@@ -1,0 +1,16 @@
+# 用户数据：绝对不要提交
+app.db
+app.db-shm
+app.db-wal
+blobs/
+
+# 构建与审计产物
+.space-build/
+audits/
+client/dist/
+client/dist-cvm/
+server/dist/
+node_modules/
+.bun-cache/
+*.tsbuildinfo
+.harness/
