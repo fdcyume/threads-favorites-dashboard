@@ -1431,11 +1431,16 @@ export function App() {
         {/* ===== 页脚作者行 =====
             Every view renders inside this <main>, so this footer sits
             at the very bottom of all of them: centered small text
-            「Made by @fdcyume」 (user request 2026-12-05). The handle
-            comes from the by-user-ID account profile (see footerAuthor
-            above), not from frozen text. The whole line is a link to
-            the author's Threads profile (threads.com/@<username>, the
-            same origin and handle form as the stored post URLs). */}
+            「Made by (头像) @fdcyume」 — the avatar was restored at
+            the user's request (2026-12-05) after the Made by wording
+            change had dropped it. The handle AND the avatar both come
+            from the by-user-ID account profile (see footerAuthor
+            above), not from frozen text: AuthorAvatar renders the
+            stored avatar copy and falls back to the initial-letter
+            avatar until the first profile resolution lands. The
+            whole line is a link to the author's Threads profile
+            (threads.com/@<username>, the same origin and handle form
+            as the stored post URLs). */}
         <footer className="mt-12 text-center text-xs text-[var(--dim)]">
           <a
             href={`https://www.threads.com/@${footerAuthor.username}`}
@@ -1445,6 +1450,7 @@ export function App() {
             className="inline-flex items-center justify-center gap-1.5 transition-opacity hover:opacity-75"
           >
             <span>Made by</span>
+            <AuthorAvatar username={footerAuthor.username} avatarUrl={footerAuthor.avatarUrl} />
             <span data-orig>@{footerAuthor.username}</span>
           </a>
         </footer>

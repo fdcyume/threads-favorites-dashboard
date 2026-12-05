@@ -18,6 +18,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const fixed = [
   "README.md",
+  "LICENSE",
   ".gitignore",
   "docs/ARCHITECTURE.md",
   "scripts/generate-package-files.mjs",
