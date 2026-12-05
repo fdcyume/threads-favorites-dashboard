@@ -121,15 +121,24 @@ function isGoneFromThreads(row: PostRow): boolean {
   return row.isGone === 1;
 }
 
-async function toPost(ctx: Ctx, row: PostRow) {
-  // Prefer the locally stored avatar copy; the remote CDN URL is only a
-  // fallback for rows whose copy has not been fetched yet.
-  let avatarUrl: string | null = row.authorAvatarUrl ?? null;
-  if (row.authorAvatarBlobKey) {
-    try {
-      avatarUrl = await ctx.blobs.getUrl(row.authorAvatarBlobKey);
-    } catch { /* keep the remote fallback */ }
+// Avatars render ONLY from locally stored blob copies. The remote
+// Threads CDN URL kept on the row is a signed link that expires within
+// days (and is origin-locked), so it is never handed to the client for
+// rendering: a row whose avatar copy has not been downloaded yet — or
+// whose copy cannot be read — renders the client's initial-letter
+// fallback instead. The stored remote URL stays on the row purely as
+// the download source for future ingest attempts.
+async function ownedAvatarUrl(ctx: Ctx, blobKey: string | null): Promise<string | null> {
+  if (!blobKey) return null;
+  try {
+    return await ctx.blobs.getUrl(blobKey);
+  } catch {
+    return null;
   }
+}
+
+async function toPost(ctx: Ctx, row: PostRow) {
+  const avatarUrl = await ownedAvatarUrl(ctx, row.authorAvatarBlobKey);
   return {
     id: row.id,
     mediaId: row.mediaId,
@@ -170,12 +179,7 @@ type SpecialPostRow = typeof schema.specialPosts.$inferSelect;
 // empty defaults because the post only gains a category/tags/note when
 // the user keeps it into the workspace.
 async function toSpecialPost(ctx: Ctx, row: SpecialPostRow) {
-  let avatarUrl: string | null = row.authorAvatarUrl ?? null;
-  if (row.authorAvatarBlobKey) {
-    try {
-      avatarUrl = await ctx.blobs.getUrl(row.authorAvatarBlobKey);
-    } catch { /* keep the remote fallback */ }
-  }
+  const avatarUrl = await ownedAvatarUrl(ctx, row.authorAvatarBlobKey);
   return {
     id: row.id,
     mediaId: row.mediaId,
@@ -213,7 +217,9 @@ async function toSpecialPost(ctx: Ctx, row: SpecialPostRow) {
 // The Threads profile-pic CDN URL is signed and expires within days, so
 // every ingest path (saved posts, 特别关注 posts, watched authors) keeps
 // a local copy under avatars/<username>.jpg. Best-effort: any failure
-// just leaves the caller with the remote URL / letter fallback.
+// leaves the row without a local copy — rendering then shows the
+// letter fallback (see ownedAvatarUrl); the remote URL stays stored
+// only as the download source for a later attempt.
 async function fetchAvatarBlobs(
   ctx: Ctx,
   jobs: Map<string, string>,
@@ -743,7 +749,7 @@ async function clearDemoDataIfPresent(ctx: Ctx): Promise<boolean> {
 
 export const Actions = {
   getDashboard: defineAction({
-    description: "Returns dashboard stats for the Threads saved-posts organizer: totals, category/media breakdowns, top authors (each with their avatar URL, from the locally stored copy when available) and tags, and sync state. When a category is passed, topAuthors and topTags are scoped to posts in that category only (totals and breakdowns stay global); the 已不可见 system category scopes by the user-confirmed gone flag (set only when the user clicked 查看原帖, could not open it, and marked the post), matching listSavedPosts.",
+    description: "Returns dashboard stats for the Threads saved-posts organizer: totals, category/media breakdowns, top authors (each with their avatar URL — the locally stored blob copy only, never the expiring remote CDN URL; null when no copy exists) and tags, and sync state. When a category is passed, topAuthors and topTags are scoped to posts in that category only (totals and breakdowns stay global); the 已不可见 system category scopes by the user-confirmed gone flag (set only when the user clicked 查看原帖, could not open it, and marked the post), matching listSavedPosts.",
     request: z.object({ category: z.string().max(60).default("") }),
     response: dashboardResponse,
     async handler(ctx, args): Promise<z.infer<typeof dashboardResponse>> {
@@ -788,10 +794,11 @@ export const Actions = {
         authorMap.set(r.authorUsername, cur);
       }
       // Each top author also carries their avatar so the 收藏最多的作者 row
-      // can show a face, not just a name. Prefer the locally stored blob
-      // copy (like toPost); the remote CDN URL is only a fallback. Look the
-      // author up across ALL rows, not just the facet rows: an author whose
-      // posts in this category lack an avatar copy may still have one on
+      // can show a face, not just a name. Only the locally stored blob
+      // copy is ever returned (see ownedAvatarUrl); an author without a
+      // copy renders the initial-letter fallback. Look the author up
+      // across ALL rows, not just the facet rows: an author whose posts
+      // in this category lack an avatar copy may still have one on
       // another post.
       const avatarRowByAuthor = new Map<string, PostRow>();
       for (const r of rows) {
@@ -801,12 +808,7 @@ export const Actions = {
       const topAuthors = await Promise.all(
         [...authorMap.values()].sort((a, b) => b.count - a.count).slice(0, 8).map(async (a) => {
           const avatarRow = avatarRowByAuthor.get(a.username);
-          let avatarUrl: string | null = avatarRow?.authorAvatarUrl ?? null;
-          if (avatarRow?.authorAvatarBlobKey) {
-            try {
-              avatarUrl = await ctx.blobs.getUrl(avatarRow.authorAvatarBlobKey);
-            } catch { /* keep the remote fallback */ }
-          }
+          const avatarUrl = await ownedAvatarUrl(ctx, avatarRow?.authorAvatarBlobKey ?? null);
           return { ...a, avatarUrl };
         }),
       );
@@ -833,18 +835,14 @@ export const Actions = {
       const savedMediaIds = new Set(rows.map((r) => r.mediaId));
       const specialPending = specialRows.filter((r) => r.kept === 0 && !savedMediaIds.has(r.mediaId)).length;
 
-      // Footer author profile: prefer the locally stored avatar blob
-      // copy; the remote CDN URL is only a fallback (it expires).
+      // Footer author profile: only the locally stored avatar blob copy
+      // is ever returned (see ownedAvatarUrl); the stored remote CDN URL
+      // expires and is never rendered directly.
       const profileRows = await db.select().from(schema.accountProfile).where(eq(schema.accountProfile.id, 1));
       const profileRow = profileRows[0];
       let accountProfile: { username: string; name: string; avatarUrl: string | null } | null = null;
       if (profileRow) {
-        let avatarUrl: string | null = profileRow.avatarUrl ?? null;
-        if (profileRow.avatarBlobKey) {
-          try {
-            avatarUrl = await ctx.blobs.getUrl(profileRow.avatarBlobKey);
-          } catch { /* keep the remote fallback */ }
-        }
+        const avatarUrl = await ownedAvatarUrl(ctx, profileRow.avatarBlobKey);
         accountProfile = { username: profileRow.username, name: profileRow.name, avatarUrl };
       }
 
@@ -1338,7 +1336,7 @@ export const Actions = {
   }),
 
   listWatchedAuthors: defineAction({
-    description: "Lists the authors on the user's 特别关注 (special-follow) list: @username, display name, avatar (local blob copy when available, remote URL as fallback), follower count, the immutable numeric user id once resolved, whether the last sync could not resolve the author to a Threads account, when the author was last checked, and the latest detected profile change (username / nickname / avatar, old → new, with both avatar images) plus whether that change is still unseen — the page darkens the author's chip while hasUnseenChange is true and shows the old → new comparison in a dialog. The list is user-owned: authors are only ever added/removed by the user, never by sync.",
+    description: "Lists the authors on the user's 特别关注 (special-follow) list: @username, display name, avatar (local blob copy only — the expiring remote CDN URL is never returned for rendering; no copy means a null avatar and the client shows an initial-letter fallback), follower count, the immutable numeric user id once resolved, whether the last sync could not resolve the author to a Threads account, when the author was last checked, and the latest detected profile change (username / nickname / avatar, old → new, with both avatar images) plus whether that change is still unseen — the page darkens the author's chip while hasUnseenChange is true and shows the old → new comparison in a dialog. The list is user-owned: authors are only ever added/removed by the user, never by sync.",
     request: z.object({}),
     response: z.object({
       authors: z.array(z.object({
@@ -1364,16 +1362,13 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.watchedAuthors).orderBy(desc(schema.watchedAuthors.createdAt));
-      const blobUrl = async (key: string | null, fallback: string | null): Promise<string | null> => {
-        if (key) {
-          try {
-            return await ctx.blobs.getUrl(key);
-          } catch { /* keep the remote fallback */ }
-        }
-        return fallback;
-      };
+      // Only locally stored blob copies are ever returned for rendering
+      // (see ownedAvatarUrl): the stored remote CDN URL expires and is
+      // never rendered directly; a missing copy renders the client's
+      // initial-letter fallback.
+      const blobUrl = async (key: string | null): Promise<string | null> => ownedAvatarUrl(ctx, key);
       const authors = await Promise.all(rows.map(async (r) => {
-        const avatarUrl = await blobUrl(r.avatarBlobKey, r.avatarUrl ?? null);
+        const avatarUrl = await blobUrl(r.avatarBlobKey);
         // The change record survives acknowledgement (the dialog stays
         // viewable); only the darkened highlight clears. Old avatar has
         // no remote fallback — its content-hash blob copy is the record.
@@ -1389,12 +1384,12 @@ export const Actions = {
           && r.avatarBlobKey !== null
           && r.changeNewAvatarBlobKey !== r.avatarBlobKey
           ? avatarUrl
-          : await blobUrl(r.changeNewAvatarBlobKey, avatarUrl);
+          : (await blobUrl(r.changeNewAvatarBlobKey)) ?? avatarUrl;
         const change = r.profileChangedAt != null && r.changeNewUsername != null
           ? {
               oldUsername: r.changeOldUsername ?? "",
               oldName: r.changeOldName ?? "",
-              oldAvatarUrl: await blobUrl(r.changeOldAvatarBlobKey, null),
+              oldAvatarUrl: await blobUrl(r.changeOldAvatarBlobKey),
               newUsername: r.changeNewUsername,
               newName: r.changeNewName ?? "",
               newAvatarUrl: changeNewAvatarUrl,
@@ -1881,8 +1876,9 @@ export const Actions = {
 
       // Avatar copies: the Threads profile-pic CDN URL is signed and expires
       // within days, so download the bytes once per author per sync and keep
-      // them as a local blob. Best-effort: any failure just leaves the row
-      // with the remote URL / letter fallback.
+      // them as a local blob. Best-effort: any failure leaves the row
+      // without a local copy and its avatar renders as the letter
+      // fallback — the remote URL is never rendered (see ownedAvatarUrl).
       const avatarJobs = new Map<string, string>();
       for (const p of args.posts) {
         if (p.authorAvatarUrl) avatarJobs.set(p.authorUsername, p.authorAvatarUrl);
