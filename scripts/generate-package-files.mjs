@@ -36,6 +36,7 @@ const fixed = [
   "client/src/globals.d.ts",
   "server/src/actions.ts",
   "server/src/schema.ts",
+  "server/src/testAvatarImage.ts",
   "server/tsconfig.json",
 ];
 

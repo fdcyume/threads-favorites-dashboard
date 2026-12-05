@@ -2,6 +2,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { asc, desc, eq } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import { TEST_AVATAR_JPEG_BASE64 } from "./testAvatarImage";
 
 function parseTags(raw: string): string[] {
   try {
@@ -608,6 +609,108 @@ function buildIngestFields(p: IngestPostItem, now: Date) {
     commentTotal: p.commentsFetched ? p.commentTotal : null,
     commentsFetchedAt: p.commentsFetched ? now : null,
   };
+}
+
+// --- Test-data avatar ---------------------------------------------------
+// Every test author's avatar is the single user-supplied photo (a
+// McFlurry cup with a red X drawn on it; the user asked on 2026-12-05
+// that ALL test avatars become this picture). The JPEG bytes are
+// embedded in ./testAvatarImage and stored as one shared owned blob —
+// every test author row (saved posts, 特别关注 feed posts, watched
+// authors incl. the profile-change record's old/new snapshots, and the
+// footer owner profile) points at this one key.
+const TEST_AVATAR_BLOB_KEY = "avatars/test-mcflurry.jpg";
+
+async function storeTestAvatar(ctx: Ctx): Promise<string> {
+  const binary = atob(TEST_AVATAR_JPEG_BASE64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  await ctx.blobs.put(TEST_AVATAR_BLOB_KEY, bytes, { contentType: "image/jpeg" });
+  return TEST_AVATAR_BLOB_KEY;
+}
+
+// --- Demo mode ------------------------------------------------------------
+// seedTestData fills the workspace with demo rows (authors @fdcyume and
+// @fdcyume_test1…@fdcyume_test7) so a first deployment shows every
+// module populated — this demo mode is what ships to GitHub as the
+// project's initial state. Demo rows are recognised by their media_id
+// prefix: seedTestData writes test-media-* / test-special-*, while real
+// Threads media ids are numeric and never look like that.
+//
+// The footer author is NOT demo data. It is pinned to the workspace
+// owner, anchored to their immutable numeric Threads user id below
+// (@fdcyume — the user stated explicitly on 2026-12-05 that this is
+// their public identity, not private, and must stay fixed). The demo
+// seed writes the account_profile row with this id, and clearing the
+// demo data preserves / restores that exact row instead of deleting
+// it, so the footer never disappears and never falls back to a test
+// account; the first real sync then refreshes the same row BY user id
+// with the owner's current real profile.
+const OWNER_USERNAME = "fdcyume";
+const OWNER_USER_ID = "17841478291624655";
+const DEMO_MEDIA_PREFIX = "test-";
+
+// Wipes every demo row when (and only when) the workspace is still in
+// demo mode, and returns whether it did. Called at the top of
+// refreshSavedPosts: the user's first click on 同步收藏 (or the daily
+// auto sync, which runs the same action) ends demo mode — all demo
+// posts, 特别关注 authors / feed posts and pending suggestions are
+// deleted, demo avatar blobs are removed, the AI suggestion state goes
+// back to idle — and the sync then fills the emptied workspace with
+// the connected account's real saved posts. Categories are left alone
+// (the demo seed writes exactly the 5 defaults, and anything the user
+// added while browsing the demo is theirs to keep). The pinned footer
+// author row is restored to OWNER_USERNAME / OWNER_USER_ID and keeps
+// the shared demo avatar blob until the sync stores the real one.
+async function clearDemoDataIfPresent(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const saved = await db.select({ mediaId: schema.savedPosts.mediaId }).from(schema.savedPosts);
+  const special = await db.select({ mediaId: schema.specialPosts.mediaId }).from(schema.specialPosts);
+  const isDemo = saved.some((r) => r.mediaId.startsWith(DEMO_MEDIA_PREFIX))
+    || special.some((r) => r.mediaId.startsWith(DEMO_MEDIA_PREFIX));
+  if (!isDemo) return false;
+
+  const blobKeys = new Set<string>();
+  try {
+    const listed = await ctx.blobs.list("avatars/");
+    for (const m of listed) if (m.key !== TEST_AVATAR_BLOB_KEY) blobKeys.add(m.key);
+  } catch { /* listing is best-effort; the demo avatar blob is kept either way */ }
+
+  await db.delete(schema.pendingSuggestions);
+  await db.delete(schema.savedPosts);
+  await db.delete(schema.specialPosts);
+  await db.delete(schema.watchedAuthors);
+  const sugRows = await db.select().from(schema.suggestionState).where(eq(schema.suggestionState.id, 1));
+  if (sugRows.length > 0) {
+    await db.update(schema.suggestionState)
+      .set({ status: "idle", message: "", updatedAt: new Date() })
+      .where(eq(schema.suggestionState.id, 1));
+  }
+
+  // Pin the footer author: same row, owner identity anchored by the
+  // numeric user id — never wiped with the demo data.
+  const avatarKey = await storeTestAvatar(ctx);
+  const profiles = await db.select().from(schema.accountProfile).where(eq(schema.accountProfile.id, 1));
+  const current = profiles[0];
+  const pinned = {
+    username: OWNER_USERNAME,
+    name: current && current.username === OWNER_USERNAME && current.name ? current.name : OWNER_USERNAME,
+    userId: OWNER_USER_ID,
+    avatarBlobKey: avatarKey,
+    avatarUrl: null,
+    followerCount: current && current.username === OWNER_USERNAME ? current.followerCount : 0,
+    updatedAt: new Date(),
+  };
+  if (current) {
+    await db.update(schema.accountProfile).set(pinned).where(eq(schema.accountProfile.id, 1));
+  } else {
+    await db.insert(schema.accountProfile).values({ id: 1, ...pinned });
+  }
+
+  for (const key of blobKeys) {
+    try { await ctx.blobs.delete(key); } catch { /* best-effort */ }
+  }
+  return true;
 }
 
 export const Actions = {
@@ -1822,6 +1925,452 @@ export const Actions = {
     },
   }),
 
+  seedTestData: defineAction({
+    description: "Seeds the workspace's DEMO MODE — the populated state a first deployment ships with (and what is published to GitHub as the project's initial demo). Wipes ALL local workspace data (saved posts, pending AI suggestions, 特别关注 authors and feed posts, categories, account/footer profile, sync state, and every stored avatar blob — same sweep as resetToInitialState) and then fills every module with clearly-marked demo data at the user's explicit request: authors @fdcyume_test1–@fdcyume_test7 whose avatars are all the one user-supplied photo (a McFlurry cup with a red X, stored as the shared blob avatars/test-mcflurry.jpg), follower counts and bios; 10 saved posts spread over the 5 default categories plus 未分类， with varied media types, like counts, hashtags, tags, notes, starred / archived / user-confirmed-gone / local-only flags, 贴主追加 segments, pinned comments, and top-3-by-likes comments with realistic comment totals; 2 pending AI suggestions on uncategorized posts; 4 watched （特别关注） authors — one with an unseen profile change (old → new nickname + avatar) for the change dialog, one that could not be resolved; 3 pending 特别关注 feed posts plus one kept marker; and a healthy sync state. The footer account profile is NOT a test account: it is pinned to the workspace owner @fdcyume, anchored to their real numeric Threads user id 17841478291624655 (the user's own public identity, fixed at their explicit request), so the footer shows the owner and links to their real Threads homepage even in demo mode. Demo rows carry test-* media ids; the first refreshSavedPosts sync wipes them all and replaces them with the connected account's real saved posts (the pinned footer row survives). It never touches any Threads account and never starts a sync itself.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), savedPosts: z.number(), specialPosts: z.number(), watchedAuthors: z.number() }),
+    async handler(ctx): Promise<{ ok: true; savedPosts: number; specialPosts: number; watchedAuthors: number }> {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+
+      // 1. Wipe everything, including every stored avatar blob, so no
+      // real post, account name, or profile picture survives.
+      const oldRows = await db.select().from(schema.savedPosts);
+      const blobKeys = new Set<string>();
+      for (const r of oldRows) if (r.authorAvatarBlobKey) blobKeys.add(r.authorAvatarBlobKey);
+      try {
+        const listed = await ctx.blobs.list("avatars/");
+        for (const m of listed) blobKeys.add(m.key);
+      } catch { /* listing is best-effort; row keys above are the main set */ }
+      await db.delete(schema.pendingSuggestions);
+      await db.delete(schema.savedPosts);
+      await db.delete(schema.specialPosts);
+      await db.delete(schema.watchedAuthors);
+      await db.delete(schema.accountProfile);
+      await db.delete(schema.categories);
+      for (const key of blobKeys) {
+        try { await ctx.blobs.delete(key); } catch { /* best-effort */ }
+      }
+
+      // 2. Categories: exactly the 5 defaults, like a first run.
+      for (const name of ["AI工具", "学习干货", "职场成长", "生活灵感", "兴趣爱好"]) {
+        await db.insert(schema.categories).values({ name, createdAt: now });
+      }
+
+      // 3. Test authors. Every test avatar is the one user-supplied
+      // photo (see storeTestAvatar): all authors, fdcyume_test1's "old" avatar
+      // in the profile-change record, and the footer owner share the
+      // same blob key, per the user's 2026-12-05 request.
+      type TestAuthor = { username: string; name: string; bio: string; followers: number; avatarKey: string };
+      const authorSpecs: { username: string; name: string; bio: string; followers: number }[] = [
+        { username: "fdcyume_test1", name: "fdcyume_test1", bio: "测试账号 1 号，专门发测试帖子。", followers: 1234 },
+        { username: "fdcyume_test2", name: "fdcyume_test2", bio: "测试账号 2 号，分享学习类测试内容。", followers: 567 },
+        { username: "fdcyume_test3", name: "fdcyume_test3", bio: "测试账号 3 号。", followers: 89 },
+        { username: "fdcyume_test4", name: "fdcyume_test4", bio: "测试账号 4 号，长帖测试专用。", followers: 2026 },
+        { username: "fdcyume_test5", name: "fdcyume_test5", bio: "测试账号 5 号。", followers: 42 },
+        { username: "fdcyume_test6", name: "fdcyume_test6", bio: "测试账号 6 号，只在特别关注里出现。", followers: 321 },
+        { username: "fdcyume_test7", name: "fdcyume_test7", bio: "", followers: 0 },
+      ];
+      const testAvatarKey = await storeTestAvatar(ctx);
+      const authors = new Map<string, TestAuthor>();
+      for (const spec of authorSpecs) {
+        authors.set(spec.username, { username: spec.username, name: spec.name, bio: spec.bio, followers: spec.followers, avatarKey: testAvatarKey });
+      }
+      const test1OldAvatarKey = testAvatarKey;
+      const ownerAvatarKey = testAvatarKey;
+
+      const A = (username: string): TestAuthor => authors.get(username) as TestAuthor;
+      const comment = (author: string, text: string, likeCount: number, postUrl: string) => ({
+        authorUsername: author,
+        authorName: A(author).name,
+        text,
+        likeCount,
+        commentUrl: postUrl,
+      });
+
+      // 4. Saved posts: 2 per author fdcyume_test1–fdcyume_test5, covering categories,
+      // media types, and every card state (starred / archived / gone /
+      // local-only / uncategorized / with & without comments).
+      type TestPost = {
+        mediaId: string; author: string; caption: string; mediaType: string;
+        likeCount: number; createdAt: string; hashtags: string[];
+        segments: string[]; pinned: { author: string; text: string; likes: number } | null;
+        comments: { author: string; text: string; likes: number }[]; commentTotal: number | null;
+        category: string; tags: string[]; note: string;
+        starred?: boolean; archived?: boolean; gone?: boolean; localOnly?: boolean;
+      };
+      const postSpecs: TestPost[] = [
+        {
+          mediaId: "test-media-001", author: "fdcyume_test1", mediaType: "TEXT_ONLY", likeCount: 128,
+          caption: "【测试帖子】这是一个测试用的 AI 小工具介绍：把收藏的帖子自动分类、打标签。这条帖子带贴主追加、置顶评论和三条评论，用来测试卡片的完整展示。",
+          createdAt: "2026-12-05T10:30:00+08:00", hashtags: ["测试", "AI工具"],
+          segments: [
+            "【贴主追加测试 1】补充说明：这个工具是测试数据里虚构的，不对应任何真实产品。",
+            "【贴主追加测试 2】再补充一段：追加可以有多段，每段独立成段展示。",
+          ],
+          pinned: { author: "fdcyume_test1", text: "【置顶评论测试】这条是贴主置顶评论，单独用金色框展示。", likes: 66 },
+          comments: [
+            { author: "fdcyume_test2", text: "【评论测试】这条评论点赞最高，排在评论区第一条。", likes: 45 },
+            { author: "fdcyume_test3", text: "【评论测试】第二条评论，点赞数居中。", likes: 30 },
+            { author: "fdcyume_test4", text: "【评论测试】第三条评论，点赞最少但仍在前三条里。", likes: 12 },
+          ],
+          commentTotal: 15, category: "AI工具", tags: ["测试标签", "AI工具"], note: "这是一条测试备注。", starred: true,
+        },
+        {
+          mediaId: "test-media-002", author: "fdcyume_test2", mediaType: "IMAGE", likeCount: 256,
+          caption: "【测试帖子】分享一个测试用的学习方法：把要背的内容拆成小卡片，每天复习三轮。这是一条图片类型的测试帖子。",
+          createdAt: "2026-12-04T21:15:00+08:00", hashtags: ["学习方法"],
+          segments: [], pinned: null,
+          comments: [
+            { author: "fdcyume_test1", text: "【评论测试】这个方法我也在用，测试评论一条。", likes: 21 },
+            { author: "fdcyume_test5", text: "【评论测试】图片帖子的评论测试。", likes: 9 },
+            { author: "fdcyume_test3", text: "【评论测试】第三条，点赞个位数。", likes: 3 },
+          ],
+          commentTotal: 8, category: "学习干货", tags: ["学习方法"], note: "",
+        },
+        {
+          mediaId: "test-media-003", author: "fdcyume_test3", mediaType: "TEXT_ONLY", likeCount: 37,
+          caption: "【测试帖子】最近在测试怎么安排每天的学习计划：早上背单词，下午做题，晚上复盘。这条帖子故意留在未分类，上面挂着一条 AI 建议，用来测试建议的展示和接受。",
+          createdAt: "2026-12-04T09:05:00+08:00", hashtags: [],
+          segments: [], pinned: null,
+          comments: [
+            { author: "fdcyume_test4", text: "【评论测试】计划表测试评论。", likes: 6 },
+            { author: "fdcyume_test2", text: "【评论测试】复盘很重要，测试评论第二条。", likes: 2 },
+          ],
+          commentTotal: 5, category: "未分类", tags: [], note: "",
+        },
+        {
+          mediaId: "test-media-004", author: "fdcyume_test1", mediaType: "CAROUSEL", likeCount: 512,
+          caption: "【测试帖子】图集类型测试：面试准备清单一共五张图，分别是简历、项目介绍、常见问题、模拟面试和复盘。这条用来测试图集类型标签。",
+          createdAt: "2026-12-03T18:40:00+08:00", hashtags: ["面试", "职场"],
+          segments: ["【贴主追加测试】图集的原图说明在第二张图后面，测试追加一段。"],
+          pinned: null,
+          comments: [
+            { author: "fdcyume_test5", text: "【评论测试】清单很全，测试评论。", likes: 58 },
+            { author: "fdcyume_test2", text: "【评论测试】模拟面试那张最有用。", likes: 34 },
+            { author: "fdcyume_test3", text: "【评论测试】图集评论第三条。", likes: 17 },
+          ],
+          commentTotal: 20, category: "职场成长", tags: ["职场", "测试标签"], note: "",
+        },
+        {
+          mediaId: "test-media-005", author: "fdcyume_test4", mediaType: "TEXT_ONLY", likeCount: 88,
+          caption: "【测试帖子】周末去测试一个新展览，顺手记了几条生活灵感。这条帖子被标成了「原帖已不可见」，用来测试已不可见的角标和分类。",
+          createdAt: "2026-12-02T14:20:00+08:00", hashtags: ["生活"],
+          segments: [], pinned: null,
+          comments: [
+            { author: "fdcyume_test1", text: "【评论测试】展览评论测试。", likes: 11 },
+            { author: "fdcyume_test2", text: "【评论测试】第二条。", likes: 5 },
+            { author: "fdcyume_test5", text: "【评论测试】第三条。", likes: 1 },
+          ],
+          commentTotal: 3, category: "生活灵感", tags: ["灵感"], note: "", gone: true,
+        },
+        {
+          mediaId: "test-media-006", author: "fdcyume_test5", mediaType: "TEXT_ONLY", likeCount: 64,
+          caption: "【测试帖子】这条测试帖子被归档了，只在「已归档」里能看到，用来测试归档列表和归档页的删除按钮。",
+          createdAt: "2026-12-01T20:00:00+08:00", hashtags: [],
+          segments: [], pinned: null,
+          comments: [
+            { author: "fdcyume_test3", text: "【评论测试】归档帖子的评论。", likes: 4 },
+          ],
+          commentTotal: 1, category: "兴趣爱好", tags: ["归档测试"], note: "", archived: true,
+        },
+        {
+          mediaId: "test-media-007", author: "fdcyume_test2", mediaType: "TEXT_ONLY", likeCount: 19,
+          caption: "【测试帖子】试了一个测试用的 AI 写作小工具，能把长文缩成短摘要。这条也留在未分类，挂着另一条 AI 建议。",
+          createdAt: "2026-11-30T11:11:00+08:00", hashtags: ["AI"],
+          segments: [], pinned: null, comments: [], commentTotal: 0,
+          category: "未分类", tags: [], note: "",
+        },
+        {
+          mediaId: "test-media-008", author: "fdcyume_test3", mediaType: "IMAGE", likeCount: 999,
+          caption: "【测试帖子】这条是从特别关注里收藏到工作台的测试帖子，只存在本地，卡片上会带「只存在本地」标记；同时它也是星标帖子，点赞数是测试数据里最高的。",
+          createdAt: "2026-11-29T16:45:00+08:00", hashtags: ["效率"],
+          segments: [], pinned: null,
+          comments: [
+            { author: "fdcyume_test1", text: "【评论测试】本地收藏帖子的评论，点赞最高。", likes: 120 },
+            { author: "fdcyume_test4", text: "【评论测试】第二条评论。", likes: 77 },
+            { author: "fdcyume_test2", text: "【评论测试】第三条评论。", likes: 40 },
+          ],
+          commentTotal: 30, category: "AI工具", tags: ["AI工具", "效率"], note: "", starred: true, localOnly: true,
+        },
+        {
+          mediaId: "test-media-009", author: "fdcyume_test4", mediaType: "VIDEO", likeCount: 45,
+          caption: "【测试帖子】这是一个长帖测试：正文第一段在这里，后面还有三段贴主追加，用来测试长帖的追加分段展示。",
+          createdAt: "2026-11-28T08:30:00+08:00", hashtags: ["长帖测试"],
+          segments: [
+            "【贴主追加测试 1/3】长帖第二段，讲测试数据的组织方式。",
+            "【贴主追加测试 2/3】长帖第三段，讲评论和点赞数的测试值。",
+            "【贴主追加测试 3/3】长帖最后一段，测试到此结束。",
+          ],
+          pinned: { author: "fdcyume_test4", text: "【置顶评论测试】长帖的置顶评论，测试置顶和追加同时出现时的展示。", likes: 25 },
+          comments: [
+            { author: "fdcyume_test5", text: "【评论测试】长帖评论第一条。", likes: 15 },
+            { author: "fdcyume_test1", text: "【评论测试】长帖评论第二条。", likes: 8 },
+          ],
+          commentTotal: 9, category: "学习干货", tags: ["长帖"], note: "长帖测试备注。",
+        },
+        {
+          mediaId: "test-media-010", author: "fdcyume_test5", mediaType: "TEXT_ONLY", likeCount: 7,
+          caption: "【测试帖子】一条最简单的未分类测试帖子：没有评论、没有标签、没有备注，用来测试空状态的展示。",
+          createdAt: "2026-11-27T19:19:00+08:00", hashtags: [],
+          segments: [], pinned: null, comments: [], commentTotal: 0,
+          category: "未分类", tags: [], note: "",
+        },
+      ];
+
+      const savedIdByMediaId = new Map<string, number>();
+      for (const spec of postSpecs) {
+        const author = A(spec.author);
+        const postUrl = `https://www.threads.com/@${spec.author}/post/${spec.mediaId.toUpperCase()}`;
+        const inserted = await db.insert(schema.savedPosts).values({
+          mediaId: spec.mediaId,
+          caption: spec.caption,
+          authorUsername: author.username,
+          authorName: author.name,
+          authorBio: author.bio,
+          authorAvatarUrl: null,
+          authorAvatarBlobKey: author.avatarKey,
+          authorFollowerCount: author.followers,
+          mediaType: spec.mediaType,
+          likeCount: spec.likeCount,
+          postUrl,
+          postCreatedAt: new Date(spec.createdAt),
+          hashtags: JSON.stringify(spec.hashtags),
+          continuation: spec.segments.join("\n\n"),
+          continuationSegments: JSON.stringify(spec.segments),
+          pinnedComment: spec.pinned ? JSON.stringify(comment(spec.pinned.author, spec.pinned.text, spec.pinned.likes, postUrl)) : null,
+          topComments: JSON.stringify(spec.comments.map((c) => comment(c.author, c.text, c.likes, postUrl))),
+          commentTotal: spec.commentTotal,
+          commentsFetchedAt: now,
+          category: spec.category,
+          tags: JSON.stringify(spec.tags),
+          note: spec.note,
+          isRead: 0,
+          isStarred: spec.starred ? 1 : 0,
+          isArchived: spec.archived ? 1 : 0,
+          isGone: spec.gone ? 1 : 0,
+          isLocalOnly: spec.localOnly ? 1 : 0,
+          archivedAt: now,
+          lastSeenInThreadsAt: now,
+          fetchedAt: now,
+          updatedAt: now,
+        }).returning({ id: schema.savedPosts.id });
+        const newId = inserted[0]?.id;
+        if (newId !== undefined) savedIdByMediaId.set(spec.mediaId, newId);
+      }
+
+      // 5. Pending AI suggestions on the two uncategorized posts that
+      // were written to carry them, so the suggestion styling, the
+      // summary-in-note flow, and 接受建议 all have something to show.
+      const suggestionSpecs: { mediaId: string; category: string; tags: string[]; summary: string }[] = [
+        { mediaId: "test-media-003", category: "学习干货", tags: ["测试建议", "学习方法"], summary: "这条测试帖子讲的是如何安排每天的学习计划。" },
+        { mediaId: "test-media-007", category: "AI工具", tags: ["AI工具"], summary: "这条测试帖子介绍了一个测试用的 AI 写作小工具。" },
+      ];
+      for (const s of suggestionSpecs) {
+        const postId = savedIdByMediaId.get(s.mediaId);
+        if (postId === undefined) continue;
+        await db.insert(schema.pendingSuggestions).values({
+          postId, category: s.category, tags: JSON.stringify(s.tags), summary: s.summary, createdAt: now,
+        }).onConflictDoNothing();
+      }
+      const sugRows = await db.select().from(schema.suggestionState).where(eq(schema.suggestionState.id, 1));
+      if (sugRows.length === 0) {
+        await db.insert(schema.suggestionState).values({ id: 1, status: "done", message: "已生成 2 条建议", updatedAt: now });
+      } else {
+        await db.update(schema.suggestionState).set({ status: "done", message: "已生成 2 条建议", updatedAt: now }).where(eq(schema.suggestionState.id, 1));
+      }
+
+      // 6. 特别关注 authors: fdcyume_test1 carries an unseen profile
+      // change (nickname + avatar) so the darkened chip and the
+      // old → new dialog have data; fdcyume_test7 could not be resolved.
+      const test1 = A("fdcyume_test1");
+      await db.insert(schema.watchedAuthors).values({
+        username: "fdcyume_test1", name: "fdcyume_test1", userId: "900001",
+        avatarBlobKey: test1.avatarKey, avatarUrl: null, followerCount: test1.followers,
+        lastSeenMediaId: "test-special-001", lastCheckedAt: now, resolveFailed: 0,
+        avatarHash: null, profileBaselineAt: now,
+        hasUnseenChange: 1,
+        changeOldUsername: "fdcyume_test1", changeOldName: "fdcyume_test1（旧昵称）", changeOldAvatarBlobKey: test1OldAvatarKey,
+        changeNewUsername: "fdcyume_test1", changeNewName: "fdcyume_test1", changeNewAvatarBlobKey: test1.avatarKey,
+        profileChangedAt: new Date("2026-12-05T09:00:00+08:00"),
+        createdAt: new Date("2026-12-01T10:00:00+08:00"),
+      });
+      await db.insert(schema.watchedAuthors).values({
+        username: "fdcyume_test2", name: "fdcyume_test2", userId: "900002",
+        avatarBlobKey: A("fdcyume_test2").avatarKey, avatarUrl: null, followerCount: A("fdcyume_test2").followers,
+        lastSeenMediaId: "test-special-002", lastCheckedAt: now, resolveFailed: 0,
+        avatarHash: null, profileBaselineAt: now, hasUnseenChange: 0,
+        createdAt: new Date("2026-12-02T10:00:00+08:00"),
+      });
+      await db.insert(schema.watchedAuthors).values({
+        username: "fdcyume_test6", name: "fdcyume_test6", userId: "900006",
+        avatarBlobKey: A("fdcyume_test6").avatarKey, avatarUrl: null, followerCount: A("fdcyume_test6").followers,
+        lastSeenMediaId: "test-special-003", lastCheckedAt: now, resolveFailed: 0,
+        avatarHash: null, profileBaselineAt: now, hasUnseenChange: 0,
+        createdAt: new Date("2026-12-03T10:00:00+08:00"),
+      });
+      await db.insert(schema.watchedAuthors).values({
+        username: "fdcyume_test7", name: "", userId: null,
+        avatarBlobKey: A("fdcyume_test7").avatarKey, avatarUrl: null, followerCount: 0,
+        lastSeenMediaId: null, lastCheckedAt: now, resolveFailed: 1,
+        avatarHash: null, profileBaselineAt: null, hasUnseenChange: 0,
+        createdAt: new Date("2026-12-04T10:00:00+08:00"),
+      });
+
+      // 7. 特别关注 feed: three pending posts awaiting a keep/discard
+      // decision, plus the kept marker for the saved local-only post.
+      type TestSpecial = {
+        mediaId: string; author: string; caption: string; mediaType: string;
+        likeCount: number; createdAt: string; segments: string[];
+        pinned: { author: string; text: string; likes: number } | null;
+        comments: { author: string; text: string; likes: number }[]; commentTotal: number | null;
+        kept: boolean;
+      };
+      const specialSpecs: TestSpecial[] = [
+        {
+          mediaId: "test-special-001", author: "fdcyume_test1", mediaType: "TEXT_ONLY", likeCount: 77,
+          caption: "【特别关注测试帖】fdcyume_test1 的一条新帖，还在特别关注里等你决定收藏还是不收藏，带评论和贴主追加。",
+          createdAt: "2026-12-05T08:12:00+08:00",
+          segments: ["【贴主追加测试】特别关注新帖的追加段。"],
+          pinned: null,
+          comments: [
+            { author: "fdcyume_test3", text: "【评论测试】特别关注新帖的评论第一条。", likes: 18 },
+            { author: "fdcyume_test2", text: "【评论测试】特别关注新帖的评论第二条。", likes: 7 },
+          ],
+          commentTotal: 6, kept: false,
+        },
+        {
+          mediaId: "test-special-002", author: "fdcyume_test2", mediaType: "IMAGE", likeCount: 33,
+          caption: "【特别关注测试帖】fdcyume_test2 的新帖测试，图片类型，等你决定要不要收藏到工作台。",
+          createdAt: "2026-12-04T22:03:00+08:00",
+          segments: [], pinned: null,
+          comments: [
+            { author: "fdcyume_test1", text: "【评论测试】这条新帖的唯一评论。", likes: 5 },
+          ],
+          commentTotal: 2, kept: false,
+        },
+        {
+          mediaId: "test-special-003", author: "fdcyume_test6", mediaType: "TEXT_ONLY", likeCount: 12,
+          caption: "【特别关注测试帖】fdcyume_test6 的第一条帖子，带一条置顶评论，用来测试特别关注卡片的置顶展示。",
+          createdAt: "2026-12-03T12:30:00+08:00",
+          segments: [],
+          pinned: { author: "fdcyume_test6", text: "【置顶评论测试】特别关注帖子的置顶评论。", likes: 9 },
+          comments: [
+            { author: "fdcyume_test4", text: "【评论测试】fdcyume_test6 帖子的评论。", likes: 3 },
+          ],
+          commentTotal: 4, kept: false,
+        },
+        {
+          mediaId: "test-media-008", author: "fdcyume_test3", mediaType: "IMAGE", likeCount: 999,
+          caption: "【测试帖子】这条是从特别关注里收藏到工作台的测试帖子，只存在本地，卡片上会带「只存在本地」标记；同时它也是星标帖子，点赞数是测试数据里最高的。",
+          createdAt: "2026-11-29T16:45:00+08:00",
+          segments: [], pinned: null, comments: [], commentTotal: 30, kept: true,
+        },
+      ];
+      for (const spec of specialSpecs) {
+        const author = A(spec.author);
+        const postUrl = `https://www.threads.com/@${spec.author}/post/${spec.mediaId.toUpperCase()}`;
+        await db.insert(schema.specialPosts).values({
+          mediaId: spec.mediaId,
+          caption: spec.caption,
+          authorUsername: author.username,
+          authorName: author.name,
+          authorBio: author.bio,
+          authorAvatarUrl: null,
+          authorAvatarBlobKey: author.avatarKey,
+          authorFollowerCount: author.followers,
+          mediaType: spec.mediaType,
+          likeCount: spec.likeCount,
+          postUrl,
+          postCreatedAt: new Date(spec.createdAt),
+          hashtags: "[]",
+          continuation: spec.segments.join("\n\n"),
+          continuationSegments: JSON.stringify(spec.segments),
+          pinnedComment: spec.pinned ? JSON.stringify(comment(spec.pinned.author, spec.pinned.text, spec.pinned.likes, postUrl)) : null,
+          topComments: JSON.stringify(spec.comments.map((c) => comment(c.author, c.text, c.likes, postUrl))),
+          commentTotal: spec.commentTotal,
+          commentsFetchedAt: now,
+          kept: spec.kept ? 1 : 0,
+          fetchedAt: now,
+          updatedAt: now,
+        }).onConflictDoNothing();
+      }
+
+      // 8. Footer account profile + sync state, so the page reads as a
+      // healthy, just-synced demo workspace. The footer profile is the
+      // workspace OWNER pinned by their real numeric user id (@fdcyume,
+      // 17841478291624655) — not a test account — so the footer credit
+      // and its link to the owner's real Threads homepage stay fixed
+      // in demo mode and across the demo wipe on first sync.
+      await db.insert(schema.accountProfile).values({
+        id: 1, username: "fdcyume", name: "fdcyume", userId: "17841478291624655",
+        avatarBlobKey: ownerAvatarKey, avatarUrl: null, followerCount: 100, updatedAt: now,
+      });
+      const syncRows = await db.select().from(schema.syncState).where(eq(schema.syncState.id, 1));
+      const syncValues = {
+        lastSyncedAt: now, lastCompleteSyncAt: null, syncStartedAt: null,
+        lastStatus: "ok", totalFromThreads: postSpecs.length, accountUsername: "fdcyume",
+      };
+      if (syncRows.length === 0) {
+        await db.insert(schema.syncState).values({ id: 1, ...syncValues });
+      } else {
+        await db.update(schema.syncState).set(syncValues).where(eq(schema.syncState.id, 1));
+      }
+
+      ctx.invalidateQueries();
+      return { ok: true, savedPosts: postSpecs.length, specialPosts: specialSpecs.filter((s) => !s.kept).length, watchedAuthors: 4 };
+    },
+  }),
+
+  replaceTestAvatars: defineAction({
+    description: "Points every test author's avatar at the one user-supplied photo (a McFlurry cup with a red X drawn on it, provided by the user on 2026-12-05): stores the embedded JPEG as the shared blob avatars/test-mcflurry.jpg and re-points the avatar blob key of every saved post, every 特别关注 feed post, every watched author (including the profile-change record's old and new avatar snapshots), and the footer account profile. Only rows whose current avatar key is one of the generated test SVG avatars (avatars/test-*.svg) or that shared key are touched — real synced avatars are never overwritten. Nothing else about the rows changes.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), updated: z.number() }),
+    async handler(ctx): Promise<{ ok: true; updated: number }> {
+      const db = ctx.db<typeof schema>();
+      const key = await storeTestAvatar(ctx);
+      const isTestAvatarKey = (k: string | null): boolean =>
+        k !== null && (k === TEST_AVATAR_BLOB_KEY || (k.startsWith("avatars/test-") && k.endsWith(".svg")));
+      let updated = 0;
+
+      const saved = await db.select().from(schema.savedPosts);
+      for (const r of saved) {
+        if (isTestAvatarKey(r.authorAvatarBlobKey) && r.authorAvatarBlobKey !== key) {
+          await db.update(schema.savedPosts).set({ authorAvatarBlobKey: key }).where(eq(schema.savedPosts.id, r.id));
+          updated++;
+        }
+      }
+      const special = await db.select().from(schema.specialPosts);
+      for (const r of special) {
+        if (isTestAvatarKey(r.authorAvatarBlobKey) && r.authorAvatarBlobKey !== key) {
+          await db.update(schema.specialPosts).set({ authorAvatarBlobKey: key }).where(eq(schema.specialPosts.id, r.id));
+          updated++;
+        }
+      }
+      const watched = await db.select().from(schema.watchedAuthors);
+      for (const r of watched) {
+        const patch: { avatarBlobKey?: string; changeOldAvatarBlobKey?: string; changeNewAvatarBlobKey?: string } = {};
+        if (isTestAvatarKey(r.avatarBlobKey) && r.avatarBlobKey !== key) patch.avatarBlobKey = key;
+        if (isTestAvatarKey(r.changeOldAvatarBlobKey) && r.changeOldAvatarBlobKey !== key) patch.changeOldAvatarBlobKey = key;
+        if (isTestAvatarKey(r.changeNewAvatarBlobKey) && r.changeNewAvatarBlobKey !== key) patch.changeNewAvatarBlobKey = key;
+        if (Object.keys(patch).length > 0) {
+          await db.update(schema.watchedAuthors).set(patch).where(eq(schema.watchedAuthors.id, r.id));
+          updated++;
+        }
+      }
+      const profiles = await db.select().from(schema.accountProfile);
+      for (const r of profiles) {
+        if (isTestAvatarKey(r.avatarBlobKey) && r.avatarBlobKey !== key) {
+          await db.update(schema.accountProfile).set({ avatarBlobKey: key }).where(eq(schema.accountProfile.id, r.id));
+          updated++;
+        }
+      }
+
+      ctx.invalidateQueries();
+      return { ok: true, updated };
+    },
+  }),
+
   resetToInitialState: defineAction({
     description: "Wipes ALL local data and returns the workspace to its first-run state: deletes every saved post, pending AI suggestion, 特别关注 author and pending 特别关注 post, deletes all stored author-avatar blobs, resets categories to exactly the 5 defaults (AI工具 / 学习干货 / 职场成长 / 生活灵感 / 兴趣爱好), resets the sync state to never-synced with no account username stored, deletes the stored account (footer author) profile, and resets the AI suggestion state to idle. It never starts a sync and never touches any Threads account — after a reset the workspace stays empty until the user manually syncs with their own connected Threads account. Used before publishing/sharing the project so no saved posts, account name, or other personal data remain.",
     request: z.object({}),
@@ -1922,7 +2471,7 @@ export const Actions = {
   }),
 
   refreshSavedPosts: defineAction({
-    description: "Starts a background sync via threads-cli with two parts. (1) Threads saved posts: only NEW saved posts are pulled — it pages the saved list (newest first) until a whole page is already archived, fetches each new post's like count and comments at that first sync (the numbers are stored then and never refreshed in the background afterwards), and ingests only the new posts. Historical posts' like counts and comment counts are NOT re-fetched or updated, and there is no batch detection of posts that disappeared from Threads: a post enters 已不可见 only when the user clicks 查看原帖, finds it cannot be opened, and confirms marking it. (2) 特别关注 check: for each author on the user's special-follow list (and ONLY those authors — never the whole Threads following list), the task resolves the author's CURRENT profile by their immutable numeric user id whenever one is stored (user-profile --user-id, so a renamed author is still found; --username is only the fallback / first-resolution path), pulls the author's latest posts via profile-threads — which in reality mixes in the author's replies and self-reply chain segments as standalone entries, so the task cross-checks profile-replies plus the comment ids of the fetched page to flag replies (isReply) and only original posts are ingested as new feed posts (flagged replies instead clean up any still-pending reply row an older sync let through) — and ingests only the originals newer than the author's stored baseline into the pending 特别关注 feed via ingestSpecialPosts; the first check for a newly added author only records the baseline and imports nothing. Post links are stored from media_permalink (the canonical …/@user/post/<code> URL): the profile-threads `url` field is a threads.net/t/<numeric media_id> link that opens only a generic Threads shell page, which is why 查看原帖 used to land nowhere — ingestSpecialPosts also rewrites the stored URL of already-known posts when a batch reports their permalink. The same ingest compares the fresh profile against the stored snapshot and records username / nickname / avatar changes (avatar compared by image content) for the 特别关注 page's change notification. (3) Account profile: the task also resolves the sync account's OWN current profile by its numeric user id (user-profile --user-id with the accounts id) and passes it as ingestSavedPosts' accountProfile, keeping the footer author credit current by user id. Comment-level invisibility does not affect a post's gone state. Returns immediately; data appears after the task calls the ingest actions. Each start stamps syncStartedAt and spawns the task under a unique per-click dedupeKey (a fixed key once folded later syncs into the first, long-finished task, leaving the status stuck on syncing forever); a still-fresh in-progress sync is not duplicated, while a syncing state older than 10 minutes is treated as a dead leftover and replaced.",
+    description: "Starts a background sync via threads-cli with two parts. (1) Threads saved posts: only NEW saved posts are pulled — it pages the saved list (newest first) until a whole page is already archived, fetches each new post's like count and comments at that first sync (the numbers are stored then and never refreshed in the background afterwards), and ingests only the new posts. Historical posts' like counts and comment counts are NOT re-fetched or updated, and there is no batch detection of posts that disappeared from Threads: a post enters 已不可见 only when the user clicks 查看原帖, finds it cannot be opened, and confirms marking it. (2) 特别关注 check: for each author on the user's special-follow list (and ONLY those authors — never the whole Threads following list), the task resolves the author's CURRENT profile by their immutable numeric user id whenever one is stored (user-profile --user-id, so a renamed author is still found; --username is only the fallback / first-resolution path), pulls the author's latest posts via profile-threads — which in reality mixes in the author's replies and self-reply chain segments as standalone entries, so the task cross-checks profile-replies plus the comment ids of the fetched page to flag replies (isReply) and only original posts are ingested as new feed posts (flagged replies instead clean up any still-pending reply row an older sync let through) — and ingests only the originals newer than the author's stored baseline into the pending 特别关注 feed via ingestSpecialPosts; the first check for a newly added author only records the baseline and imports nothing. Post links are stored from media_permalink (the canonical …/@user/post/<code> URL): the profile-threads `url` field is a threads.net/t/<numeric media_id> link that opens only a generic Threads shell page, which is why 查看原帖 used to land nowhere — ingestSpecialPosts also rewrites the stored URL of already-known posts when a batch reports their permalink. The same ingest compares the fresh profile against the stored snapshot and records username / nickname / avatar changes (avatar compared by image content) for the 特别关注 page's change notification. (3) Account profile: the task also resolves the sync account's OWN current profile by its numeric user id (user-profile --user-id with the accounts id) and passes it as ingestSavedPosts' accountProfile, keeping the footer author credit current by user id. Comment-level invisibility does not affect a post's gone state. Returns immediately; data appears after the task calls the ingest actions. Each start stamps syncStartedAt and spawns the task under a unique per-click dedupeKey (a fixed key once folded later syncs into the first, long-finished task, leaving the status stuck on syncing forever); a still-fresh in-progress sync is not duplicated, while a syncing state older than 10 minutes is treated as a dead leftover and replaced. DEMO MODE EXIT: if the workspace still holds demo rows (seedTestData's demo mode, recognised by test-* media ids), they are all wiped before the task is spawned — demo posts, 特别关注 authors and feed posts, pending suggestions, demo avatar blobs — so the sync fills an emptied workspace with the connected account's real saved posts; the footer author profile is pinned to the owner (@fdcyume, numeric user id 17841478291624655) and is preserved/restored by clearDemoDataIfPresent rather than wiped, then refreshed by that same user id during the sync.",
     request: z.object({ forceCommentRefresh: z.boolean().default(false) }),
     response: z.object({ started: z.boolean(), message: z.string() }),
     async handler(ctx) {
@@ -1945,6 +2494,15 @@ export const Actions = {
       } else {
         await db.insert(schema.syncState).values({ id: 1, lastStatus: "syncing", syncStartedAt: startedAt, totalFromThreads: 0 });
       }
+
+      // Demo mode exit: while the workspace still holds demo rows
+      // (seedTestData's fdcyume_test* data, recognised by test-*
+      // media ids), the first sync wipes them all first, so this sync
+      // fills an emptied workspace with the connected account's real
+      // saved posts. The pinned footer author row (@fdcyume, anchored
+      // to numeric user id 17841478291624655) survives the wipe and is
+      // refreshed by that same user id during the sync below.
+      const clearedDemo = await clearDemoDataIfPresent(ctx);
 
       const existing = await db.select().from(schema.savedPosts);
       const knownIds = existing.map((r) => r.mediaId);
@@ -2009,9 +2567,11 @@ export const Actions = {
       ctx.invalidateQueries();
       return {
         started: true,
-        message: watched.length > 0
-          ? `正在后台同步 Threads 收藏（只拉新帖子），并顺便检查 ${watched.length} 位特别关注作者有没有发新帖，约 1 分钟后刷新页面查看`
-          : "正在后台同步 Threads 收藏（只拉新帖子，新帖的点赞和评论会在这次同步里一起拉下来），约 1 分钟后刷新页面查看",
+        message: clearedDemo
+          ? "演示数据已清除，正在后台同步你的 Threads 收藏（只拉新帖子），约 1 分钟后刷新页面查看"
+          : watched.length > 0
+            ? `正在后台同步 Threads 收藏（只拉新帖子），并顺便检查 ${watched.length} 位特别关注作者有没有发新帖，约 1 分钟后刷新页面查看`
+            : "正在后台同步 Threads 收藏（只拉新帖子，新帖的点赞和评论会在这次同步里一起拉下来），约 1 分钟后刷新页面查看",
       };
     },
   }),

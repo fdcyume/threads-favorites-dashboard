@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type FocusEvent, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -423,6 +423,14 @@ export function App() {
   const topBarExpanded = openPanel !== null || searchOpen;
   useEffect(() => {
     if (!topBarExpanded) return;
+    // Pull-to-refresh is a touch gesture: this guard exists only for
+    // phones / tablets. On a desktop (fine pointer, mouse wheel)
+    // there is no pull-to-refresh to suspend, and installing
+    // document-level touch listeners plus overscroll overrides there
+    // is exactly the kind of scroll interference the desktop
+    // scroll-to-bottom report pointed at — so the whole effect is a
+    // no-op unless the primary pointer is coarse.
+    if (!window.matchMedia("(pointer: coarse)").matches) return;
     const html = document.documentElement;
     const body = document.body;
     const root = rootRef.current;
@@ -496,6 +504,13 @@ export function App() {
   const dash = useQuery({
     queryKey: ["dashboard", category],
     queryFn: () => api.getDashboard({ category }),
+    // Switching category re-keys this query; keep the previous
+    // dashboard on screen until the new one lands. Without this the
+    // header / facet sections unmount for the duration of the fetch,
+    // the page height collapses, and the scroll container clamps the
+    // scroll position — on desktop the view teleported (in the shell
+    // it landed at the very bottom and kept snapping back there).
+    placeholderData: keepPreviousData,
     // While a sync is running in the background, poll so the top banner
     // and the list update on their own when it finishes.
     refetchInterval: (q) => (q.state.data?.lastStatus === "syncing" ? 4000 : false),
@@ -521,6 +536,15 @@ export function App() {
     queryKey: ["posts", listArgs],
     queryFn: () => api.listSavedPosts(listArgs),
     enabled: status !== "special",
+    // Every filter change (tag / category / author / sort / search /
+    // status) re-keys this query. Keep the previous list rendered
+    // until the filtered one arrives: rendering an empty list for the
+    // duration of the fetch collapses the page height, the scroll
+    // container clamps the scroll position, and on desktop the view
+    // ended up slammed to the bottom of the page (and re-slammed on
+    // every scroll-up while the shell re-settled). With the previous
+    // data held, the swap happens in one step at the final height.
+    placeholderData: keepPreviousData,
     refetchInterval: syncing ? 4000 : false,
   });
   // The 特别关注 list (authors) drives the author dialog's watched state
@@ -792,7 +816,7 @@ export function App() {
   // first resolution lands, the synced account username stands in with
   // a letter avatar; the final fallback is the owner's handle itself.
   const footerAuthor = {
-    username: d?.accountProfile?.username ?? d?.accountUsername ?? "",
+    username: d?.accountProfile?.username ?? d?.accountUsername ?? "fdcyume",
     avatarUrl: d?.accountProfile?.avatarUrl ?? null,
   };
 
@@ -821,7 +845,7 @@ export function App() {
                   it took a column of width away from the description
                   text below; keeping it inside the title row lets the
                   description use the full column width. (The old
-                  "by @<username>" byline beside the title was removed at
+                  "by @fdcyume" byline beside the title was removed at
                   the user's request — the author credit now lives in
                   the page footer, backed by the by-ID profile.) */}
               <div className="flex items-center gap-2">
@@ -1198,7 +1222,7 @@ export function App() {
                   goneCount={d.archiveOnly}
                   total={d.total}
                   selected={category}
-                  onPick={(c) => { selectCategory(c); setOpenPanel(null); }}
+                  onPick={(c) => { selectCategory(c); setOpenPanel(null); scrollToTop(null); }}
                   onClearSelection={() => selectCategory("")}
                   onDone={invalidate}
                 />
@@ -1213,7 +1237,7 @@ export function App() {
                     { value: "VIDEO", label: "视频" },
                   ]}
                   selected={mediaType}
-                  onSelect={(v) => { setMediaType(v); setOpenPanel(null); }}
+                  onSelect={(v) => { setMediaType(v); setOpenPanel(null); scrollToTop(null); }}
                 />
               )}
               {openPanel === "sort" && (
@@ -1226,7 +1250,7 @@ export function App() {
                     { value: "author", label: "作者 A–Z" },
                   ]}
                   selected={sort}
-                  onSelect={(v) => { setSort(v as SortKey); setOpenPanel(null); }}
+                  onSelect={(v) => { setSort(v as SortKey); setOpenPanel(null); scrollToTop(null); }}
                 />
               )}
             </div>
@@ -1380,7 +1404,7 @@ export function App() {
                   onDelete={() => { setDeleteErr(""); setDeletingPost(p); }}
                   onAuthorClick={() => { setWatchErr(""); setAuthorTarget({ username: p.authorUsername, name: p.authorName, avatarUrl: p.authorAvatarUrl }); }}
                   onUpdate={(patch) => updatePost.mutate({ id: p.id, ...patch })}
-                  onTagClick={(t) => setTag(t)}
+                  onTagClick={(t) => { setTag(t); scrollToTop(null); }}
                   suggestion={suggestionById.get(p.id) ?? null}
                   acceptingSuggestion={applySug.isPending}
                   onAcceptSuggestion={() => {
@@ -2189,7 +2213,7 @@ function SpecialFeed({
             id="watch-input"
             {...FIELDS.addWatchedAuthor.username}
             aria-label="输入要特别关注的作者用户名"
-            placeholder="输入用户名，如@username"
+            placeholder="输入用户名，如@fdcyume"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-base outline-none focus:border-[var(--text)]"
