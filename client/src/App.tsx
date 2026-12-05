@@ -1431,11 +1431,11 @@ export function App() {
         {/* ===== 页脚作者行 =====
             Every view renders inside this <main>, so this footer sits
             at the very bottom of all of them: centered small text
-            作者：(头像) @用户名. The avatar + handle come from the
-            by-user-ID account profile (see footerAuthor above), not
-            from frozen text. The whole line is a link to the author's
-            Threads profile (threads.com/@<username>, the same origin
-            and handle form as the stored post URLs). */}
+            「Made by @fdcyume」 (user request 2026-12-05). The handle
+            comes from the by-user-ID account profile (see footerAuthor
+            above), not from frozen text. The whole line is a link to
+            the author's Threads profile (threads.com/@<username>, the
+            same origin and handle form as the stored post URLs). */}
         <footer className="mt-12 text-center text-xs text-[var(--dim)]">
           <a
             href={`https://www.threads.com/@${footerAuthor.username}`}
@@ -1444,8 +1444,7 @@ export function App() {
             aria-label={`在 Threads 打开作者 @${footerAuthor.username} 的主页`}
             className="inline-flex items-center justify-center gap-1.5 transition-opacity hover:opacity-75"
           >
-            <span>作者：</span>
-            <AuthorAvatar username={footerAuthor.username} avatarUrl={footerAuthor.avatarUrl} />
+            <span>Made by</span>
             <span data-orig>@{footerAuthor.username}</span>
           </a>
         </footer>

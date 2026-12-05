@@ -1,5 +1,6 @@
 {
   "name": "hatch-ts-space-threads-shou-cang-jia",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "packageManager": "bun@1.3.10",
