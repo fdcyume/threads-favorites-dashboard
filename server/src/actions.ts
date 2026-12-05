@@ -17,6 +17,34 @@ function parseHashtags(raw: string): string[] {
   } catch { return []; }
 }
 
+// Hashtags are the ORIGINAL post's Threads topics, not workspace tags.
+// They used to be painted in the same row as the user's own tags, so a
+// hashtag that happened to equal a tag showed up twice and every other
+// hashtag looked like an extra "fake" tag the user never set (user
+// report 2026-12-05, seen on demo post test-media-001: workspace tags
+// 测试标签 / AI工具 plus original hashtags 测试 / AI工具 rendered as
+// four #-items in one row). This is NOT demo-only: real ingested posts
+// carry Threads hashtags through the exact same path, so the dedupe
+// lives here, at read time — a hashtag matching one of the post's own
+// tags (trimmed, case-insensitive) is dropped, and duplicates inside
+// the hashtag list itself collapse. What remains is genuinely distinct
+// original-post topics, which the card renders on their own labeled
+// 原帖话题 line, never as tag chips. Read-time (not ingest-time) so a
+// later tag edit re-dedupes against the stored hashtags automatically.
+function dedupeHashtags(hashtags: string[], tags: string[]): string[] {
+  const tagKeys = new Set(tags.map((t) => t.trim().toLowerCase()));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const h of hashtags) {
+    const trimmed = h.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || tagKeys.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 type TopComment = {
   authorUsername: string;
   authorName: string;
@@ -120,7 +148,7 @@ async function toPost(ctx: Ctx, row: PostRow) {
     likeCount: row.likeCount,
     postUrl: row.postUrl,
     postCreatedAt: row.postCreatedAt.toISOString(),
-    hashtags: parseHashtags(row.hashtags),
+    hashtags: dedupeHashtags(parseHashtags(row.hashtags), parseTags(row.tags)),
     category: row.category,
     tags: parseTags(row.tags),
     note: row.note,
@@ -166,7 +194,7 @@ async function toSpecialPost(ctx: Ctx, row: SpecialPostRow) {
     likeCount: row.likeCount,
     postUrl: row.postUrl,
     postCreatedAt: row.postCreatedAt.toISOString(),
-    hashtags: parseHashtags(row.hashtags),
+    hashtags: dedupeHashtags(parseHashtags(row.hashtags), []),
     category: "未分类",
     tags: [] as string[],
     note: "",
@@ -855,7 +883,7 @@ export const Actions = {
   }),
 
   listSavedPosts: defineAction({
-    description: "Lists saved Threads posts with search, category, tag, media-type, author and status filters and sorting. The author filter (set by the 「只看 TA 的帖子」 button in the author dialog) matches one author's @username exactly, case-insensitively, and combines with the other filters.",
+    description: "Lists saved Threads posts with search, category, tag, media-type, author and status filters and sorting. Search is split on spaces into multiple keywords: every keyword must match (AND), and a keyword matches when it appears in any of the post's caption/continuation, pinned or top comments, tags, author @username or display name, category, or note. The author filter (set by the 「只看 TA 的帖子」 button in the author dialog) matches one author's @username exactly, case-insensitively, and combines with the other filters.",
     request: z.object({
       search: z.string().max(200).default(""),
       category: z.string().max(60).default(""),
@@ -870,18 +898,28 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let rows = await db.select().from(schema.savedPosts);
-      const q = args.search.trim().toLowerCase();
-      if (q) {
-        rows = rows.filter((r) =>
-          r.caption.toLowerCase().includes(q) ||
-          r.continuation.toLowerCase().includes(q) ||
-          (parsePinnedComment(r.pinnedComment)?.text.toLowerCase().includes(q) ?? false) ||
-          parseTopComments(r.topComments).some((c) => c.text.toLowerCase().includes(q)) ||
-          r.authorUsername.toLowerCase().includes(q) ||
-          r.authorName.toLowerCase().includes(q) ||
-          r.note.toLowerCase().includes(q) ||
-          parseTags(r.tags).some((t) => t.toLowerCase().includes(q)),
-        );
+      // Space-separated multi-keyword search (user decision 2026-12-05):
+      // the input is split on whitespace into keywords and EVERY keyword
+      // must match (AND). A keyword matches when it appears in ANY of the
+      // post's fields — caption, continuation, pinned/top comments, tags,
+      // author @username, author display name, category, or note — so
+      // tags and authors are searchable without dedicated filter buttons.
+      const keywords = args.search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (keywords.length > 0) {
+        rows = rows.filter((r) => {
+          const fields = [
+            r.caption,
+            r.continuation,
+            parsePinnedComment(r.pinnedComment)?.text ?? "",
+            ...parseTopComments(r.topComments).map((c) => c.text),
+            ...parseTags(r.tags),
+            r.authorUsername,
+            r.authorName,
+            r.category,
+            r.note,
+          ].map((f) => f.toLowerCase());
+          return keywords.every((k) => fields.some((f) => f.includes(k)));
+        });
       }
       if (args.category === "已不可见") {
         // The 已不可见 category collects every post the user confirmed
@@ -1067,7 +1105,9 @@ export const Actions = {
         .map((r) => ({
           id: r.postId,
           category: r.category,
-          tags: parseTags(r.tags),
+          // A suggestion never shows more than 4 tags (the generation
+          // cap, enforced again here so no stored row can exceed it).
+          tags: parseTags(r.tags).slice(0, 4),
           // The note-bound text is the AI's summary of the post, never
           // the classification reason (user decision 2026-12-03).
           // Suggestions stored before summaries existed have an empty
@@ -1114,7 +1154,7 @@ export const Actions = {
   }),
 
   completeSuggestions: defineAction({
-    description: "Does the actual AI suggestion generation; called only by the background task started from requestSuggestions, never by the page (an inference call takes ~20s, far beyond the page's ~10s confirmation window). Picks up to 10 uncategorized, non-archived posts that do not already have a pending suggestion, runs one inference batch (a retry is safe here — no client is waiting), stores the results in pending_suggestions, and updates the suggestion state to done / error with a user-facing message. The model may ONLY pick from the existing categories — it never proposes new category names (user decision 2026-12-03: new-category proposals duplicated what tags already express). A post that fits no existing category gets no stored suggestion and simply stays 未分类. For tags, the prompt carries the existing tag vocabulary and tells the model to reuse existing tags first; the server additionally canonicalizes any suggested tag that matches an existing tag (trimmed / case-insensitive) to the existing tag's exact spelling, so near-duplicates don't fork the vocabulary. The daily sync never calls this — only the manual 生成建议 flow does.",
+    description: "Does the actual AI suggestion generation; called only by the background task started from requestSuggestions, never by the page (an inference call takes ~20s, far beyond the page's ~10s confirmation window). Picks up to 10 uncategorized, non-archived posts that do not already have a pending suggestion, runs one inference batch (a retry is safe here — no client is waiting), stores the results in pending_suggestions, and updates the suggestion state to done / error with a user-facing message. The model may ONLY pick from the existing categories — it never proposes new category names (user decision 2026-12-03: new-category proposals duplicated what tags already express). A post that fits no existing category gets no stored suggestion and simply stays 未分类. For tags, the prompt carries the existing tag vocabulary and tells the model to reuse existing tags first; the server additionally canonicalizes any suggested tag that matches an existing tag (trimmed / case-insensitive) to the existing tag's exact spelling, so near-duplicates don't fork the vocabulary. Each post gets at most 4 suggested tags per generation (user request 2026-12-05): the prompt asks for 1–4 and the server trims anything beyond 4 after parsing. The daily sync never calls this — only the manual 生成建议 flow does.",
     request: z.object({}),
     response: z.object({ generated: z.number(), message: z.string() }),
     async handler(ctx) {
@@ -1173,7 +1213,7 @@ export const Actions = {
       const seen = new Set<number>();
       const listText = batch.map((r, i) => `${i + 1}. [id=${r.id}] 作者 @${r.authorUsername}：${`${r.caption} ${r.continuation}`.slice(0, 220).replace(/\n/g, " ")}`).join("\n");
       const tagVocab = existingTags.slice(0, 40).join("、");
-      const prompt = `你是一个收藏整理助手。下面是用户在 Threads 收藏但还没分类的帖子。请为每条帖子从已有分类中选一个最合适的分类，并给出 1-3 个简短中文标签（每个标签 2-6 个字），再给出一句对这条帖子本身的简单总结放在 summary 里（一句话概括帖子讲了什么，不超过 40 个字；只总结帖子内容，不要写为什么选这个分类、不要提分类名）。已有分类：${usable.join("、")}。只能从已有分类里选，不要提议或使用任何新分类名；如果所有已有分类都不合适，category 就填「未分类」，这条帖子会先留在未分类里。打标签时优先匹配已有标签：已有标签有${tagVocab ? `：${tagVocab}` : "（暂无）"}。能用已有标签表达的就直接用已有标签的原文，不要换一种说法另造一个意思相近的新标签；只有已有标签确实都不贴切时，才可以造一个新标签。\n\n帖子列表：\n${listText}`;
+      const prompt = `你是一个收藏整理助手。下面是用户在 Threads 收藏但还没分类的帖子。请为每条帖子从已有分类中选一个最合适的分类，并给出 1-4 个简短中文标签（每个标签 2-6 个字，一条帖子最多 4 个标签，不要多给），再给出一句对这条帖子本身的简单总结放在 summary 里（一句话概括帖子讲了什么，不超过 40 个字；只总结帖子内容，不要写为什么选这个分类、不要提分类名）。已有分类：${usable.join("、")}。只能从已有分类里选，不要提议或使用任何新分类名；如果所有已有分类都不合适，category 就填「未分类」，这条帖子会先留在未分类里。打标签时优先匹配已有标签：已有标签有${tagVocab ? `：${tagVocab}` : "（暂无）"}。能用已有标签表达的就直接用已有标签的原文，不要换一种说法另造一个意思相近的新标签；只有已有标签确实都不贴切时，才可以造一个新标签。\n\n帖子列表：\n${listText}`;
       let result: BatchResult | null = null;
       for (let attempt = 0; attempt < 2 && result === null; attempt++) {
         try {
@@ -1211,10 +1251,15 @@ export const Actions = {
             // case-insensitive) is stored in the existing tag's exact
             // spelling, so the vocabulary doesn't fork into
             // near-duplicates.
+            // At most 4 tags per post per generation (user request
+            // 2026-12-05, raised from the previous cap of 3): the
+            // lenient schema above still accepts up to 6 so an
+            // over-eager model response never fails validation —
+            // the excess is trimmed here instead.
             tags: [...new Set(s.tags.map((t) => {
               const trimmed = t.trim().slice(0, 12);
               return canonicalTag.get(trimmed.toLowerCase()) ?? trimmed;
-            }).filter((t) => t.length > 0))].slice(0, 3),
+            }).filter((t) => t.length > 0))].slice(0, 4),
             // Cap the summary so the note it lands in stays a one-liner.
             summary: (s.summary ?? "").trim().slice(0, 60),
           });

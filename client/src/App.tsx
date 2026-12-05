@@ -252,7 +252,6 @@ export function App() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("");
-  const [tag, setTag] = useState("");
   // 只看 TA 的帖子： set from the author dialog's filter button. Holds
   // one author's @username; the list then shows only that author's
   // saved posts (combined with the other filters). "" = no author
@@ -520,7 +519,6 @@ export function App() {
     () => ({
       search,
       category,
-      tag,
       mediaType,
       author: authorFilter,
       // The 特别关注 view has its own feed query; the saved-posts list
@@ -530,13 +528,13 @@ export function App() {
       sort,
       limit: 100,
     }),
-    [search, category, tag, mediaType, authorFilter, status, sort],
+    [search, category, mediaType, authorFilter, status, sort],
   );
   const list = useQuery({
     queryKey: ["posts", listArgs],
     queryFn: () => api.listSavedPosts(listArgs),
     enabled: status !== "special",
-    // Every filter change (tag / category / author / sort / search /
+    // Every filter change (category / author / sort / search /
     // status) re-keys this query. Keep the previous list rendered
     // until the filtered one arrives: rendering an empty list for the
     // duration of the fetch collapses the page height, the scroll
@@ -741,12 +739,23 @@ export function App() {
   const suggestionById = useMemo(() => new Map(suggestions.map((s) => [s.id, s])), [suggestions]);
 
   // Switching category re-scopes the 常用标签 / 收藏最多的作者 facets to the
-  // new category (via the dashboard query above). A tag filter picked under
-  // the previous category may not exist in the new one, so clear it —
-  // otherwise the list would silently filter to empty.
+  // new category (via the dashboard query above).
   const selectCategory = (next: string) => {
     setCategory(next);
-    setTag("");
+  };
+
+  // Clicking a tag (a post card's # chip or a 常用标签 chip) fills the
+  // tag straight into the search box instead of applying a separate
+  // tag filter (user request 2026-12-05). Search already matches tags
+  // and splits on spaces into AND terms, so the tag simply becomes
+  // one more search term: appended after any terms already typed,
+  // and a no-op when the tag is already among them.
+  const fillSearchWithTag = (t: string) => {
+    setSearch((prev) => {
+      const terms = prev.split(/\s+/).filter(Boolean);
+      if (terms.includes(t)) return prev;
+      return terms.length ? `${prev.trim()} ${t}` : t;
+    });
   };
 
   const toggleSelect = (id: number) => {
@@ -762,13 +771,12 @@ export function App() {
     const parts: string[] = [];
     parts.push(`状态「${statusLabelForExport}」`);
     if (category) parts.push(`分类「${category}」`);
-    if (tag) parts.push(`标签「${tag}」`);
     if (mediaType) parts.push(`类型「${MEDIA_LABEL[mediaType] ?? mediaType}」`);
     if (authorFilter) parts.push(`作者「@${authorFilter}」`);
     if (search.trim()) parts.push(`搜索「${search.trim()}」`);
     if (parts.length === 1 && status === "all" && !category) return "全部收藏（未加筛选）";
     return parts.join(" · ");
-  }, [statusLabelForExport, category, tag, mediaType, authorFilter, search, status]);
+  }, [statusLabelForExport, category, mediaType, authorFilter, search, status]);
 
   const handleExportPosts = (onlySelected = false) => {
     const source = onlySelected ? posts.filter((p) => selected.has(p.id)) : posts;
@@ -1048,7 +1056,7 @@ export function App() {
               {...FIELDS.listSavedPosts.search}
               type="search"
               aria-label="搜索收藏"
-              placeholder="搜正文、作者、标签、备注…"
+              placeholder="搜正文  标签  作者  备注…支持空格分割"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onFocus={() => { setOpenPanel(null); setTagsCollapseTick((t) => t + 1); }}
@@ -1160,17 +1168,6 @@ export function App() {
             >
               {search.trim() ? <>搜索：<span data-orig="">{search.trim().length > 10 ? `${search.trim().slice(0, 10)}…` : search.trim()}</span></> : "搜索"} {searchOpen ? "▴" : "▾"}
             </button>
-            {tag && (
-              <button
-                type="button"
-                aria-label={`清除标签筛选 ${tag}`}
-                onClick={() => setTag("")}
-                className="min-h-0 shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium"
-                style={{ background: "var(--gold-bg)", color: "var(--gold)" }}
-              >
-                标签：<span data-orig="">{tag}</span> ✕
-              </button>
-            )}
           </div>
           {searchOpen && (
             <div className="mt-2 flex items-center gap-2">
@@ -1179,7 +1176,7 @@ export function App() {
                 type="search"
                 autoFocus
                 aria-label="搜索收藏"
-                placeholder="搜正文、作者、标签、备注…"
+                placeholder="搜正文  标签  作者  备注…支持空格分割"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onFocus={() => { setOpenPanel(null); setTagsCollapseTick((t) => t + 1); }}
@@ -1268,7 +1265,7 @@ export function App() {
                   key={category}
                   label={category ? <>「<CatText name={category} />」的常用标签：</> : "常用标签："}
                   tags={d.topTags}
-                  onPick={(t) => setTag(t)}
+                  onPick={(t) => fillSearchWithTag(t)}
                   collapseTick={tagsCollapseTick}
                 />
               )}
@@ -1377,7 +1374,7 @@ export function App() {
                   <button
                     type="button"
                     aria-label="清除全部筛选"
-                    onClick={() => { setSearch(""); setCategory(""); setTag(""); setMediaType(""); setAuthorFilter(""); setStatus("all"); }}
+                    onClick={() => { setSearch(""); setCategory(""); setMediaType(""); setAuthorFilter(""); setStatus("all"); }}
                     className="mt-3 rounded-full border border-[var(--text)] px-4 text-sm"
                   >
                     清除筛选
@@ -1404,7 +1401,7 @@ export function App() {
                   onDelete={() => { setDeleteErr(""); setDeletingPost(p); }}
                   onAuthorClick={() => { setWatchErr(""); setAuthorTarget({ username: p.authorUsername, name: p.authorName, avatarUrl: p.authorAvatarUrl }); }}
                   onUpdate={(patch) => updatePost.mutate({ id: p.id, ...patch })}
-                  onTagClick={(t) => { setTag(t); scrollToTop(null); }}
+                  onTagClick={(t) => { fillSearchWithTag(t); scrollToTop(null); }}
                   suggestion={suggestionById.get(p.id) ?? null}
                   acceptingSuggestion={applySug.isPending}
                   onAcceptSuggestion={() => {
@@ -1837,7 +1834,7 @@ function TopTags({
       >
         <span>{label}</span>
         {visible.map((t) => (
-          <button key={t.tag} data-chip type="button" aria-label={`按标签 ${t.tag} 筛选`} onClick={() => onPick(t.tag)} className="inline-flex min-h-[1.875rem] items-center rounded-full bg-[var(--surface2)] px-3 py-1.5 text-xs leading-normal text-[var(--text)]">
+          <button key={t.tag} data-chip type="button" aria-label={`把标签 ${t.tag} 填入搜索框`} onClick={() => onPick(t.tag)} className="inline-flex min-h-[1.875rem] items-center rounded-full bg-[var(--surface2)] px-3 py-1.5 text-xs leading-normal text-[var(--text)]">
             <span data-orig="">{t.tag}</span> · {t.count}
           </button>
         ))}
@@ -2460,6 +2457,27 @@ function PostCard({
   // shadow so the flat layout doesn't shift. Gone posts get no frame (user
   // decision 2026-12-05 — the red outline was removed).
   const framed = checked;
+  // The post's own workspace tags (or the pending suggestion's tags)
+  // are the only # chips in the tag row. The original post's Threads
+  // hashtags are NOT workspace tags: the server already drops any
+  // hashtag that duplicates a stored tag, and here they are filtered
+  // once more against the DISPLAYED tags (a pending suggestion's tags
+  // differ from the stored ones) and rendered on their own labeled
+  // 原帖话题 line below the tag row — never as chips in the row — so
+  // they can no longer read as duplicate "fake" tags (user report
+  // 2026-12-05: tags 测试标签/AI工具 plus hashtags 测试/AI工具 painted
+  // as four tag-like items). Real synced posts take the same path;
+  // this was never a demo-only artifact.
+  const displayedTags = suggestion ? suggestion.tags : post.tags;
+  const displayedTagKeys = new Set(displayedTags.map((t) => t.trim().toLowerCase()));
+  const visibleHashtags: string[] = [];
+  for (const h of post.hashtags) {
+    const trimmed = h.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || displayedTagKeys.has(key)) continue;
+    if (visibleHashtags.some((v) => v.toLowerCase() === key)) continue;
+    visibleHashtags.push(trimmed);
+  }
   return (
     <li
       className={framed ? "w-full min-w-0 max-w-full px-3 py-5" : "w-full min-w-0 max-w-full py-5"}
@@ -2672,20 +2690,17 @@ function PostCard({
             >
               {suggestion ? <>AI 建议 · <CatText name={suggestion.category} /></> : <CatText name={post.category} />} ✎
             </button>
-            {(suggestion ? suggestion.tags : post.tags).map((t) => (
+            {displayedTags.map((t) => (
               <button
                 key={t}
                 type="button"
-                aria-label={`按标签 ${t} 筛选`}
+                aria-label={`把标签 ${t} 填入搜索框`}
                 onClick={() => onTagClick(t)}
                 className="rounded-full bg-[var(--surface2)] px-2.5 py-1.5 text-xs"
                 style={suggestion ? { background: "var(--gold-bg)", color: "var(--gold)" } : undefined}
               >
                 <span data-orig="">#{t}</span>
               </button>
-            ))}
-            {post.hashtags.slice(0, 3).map((h) => (
-              <span key={h} data-orig="" className="px-1 py-1.5 text-xs text-[var(--dim)]">#{h}</span>
             ))}
             {/* The accept button anchors the far right of this row — the
                 row directly above the divider over the 星标/归档 row —
@@ -2703,6 +2718,14 @@ function PostCard({
               </button>
             )}
           </div>
+          {visibleHashtags.length > 0 && (
+            <p className="long-text mt-1.5 text-xs text-[var(--dim)]">
+              原帖话题：
+              {visibleHashtags.slice(0, 3).map((h) => (
+                <span key={h} data-orig=""> #{h}</span>
+              ))}
+            </p>
+          )}
           <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--border)] pt-2">
             <button type="button" aria-label={post.isStarred ? "取消星标" : "加星标"} onClick={() => onUpdate({ isStarred: !post.isStarred })} className="px-2 py-1.5 text-xs" style={post.isStarred ? { color: "var(--gold)", fontWeight: 700 } : undefined}>
               {post.isStarred ? "★ 已星标" : "☆ 星标"}
