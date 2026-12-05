@@ -32,7 +32,6 @@
   --accent: #111111;
   --gold: #d97706;
   --gold-bg: #fef3c7;
-  --hot-bg: #ece8dc;
   --danger: #b91c1c;
   --radius: 10px;
   --space-surface: var(--surface);
@@ -53,7 +52,6 @@
     --accent: #f2f0eb;
     --gold: #f59e0b;
     --gold-bg: #3a2a08;
-    --hot-bg: #292620;
     --danger: #f87171;
   }
 }

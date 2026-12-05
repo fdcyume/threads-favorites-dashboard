@@ -1,1 +1,1 @@
-{"entry":"client/dist/index.html","managedCronJobs":[],"name":"Threads 收藏夹","platformVersion":31,"runtime":"typescript","slug":"threads-shou-cang-jia"}
+{"entry":"client/dist/index.html","managedCronJobs":[{"action":"refreshSavedPosts","id":"threads-saved-daily-sync","schedule":"daily@09:00","timezone":"@user.current"}],"name":"Threads 收藏夹","platformVersion":31,"runtime":"typescript","slug":"threads-shou-cang-jia"}

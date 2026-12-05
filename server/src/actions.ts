@@ -34,16 +34,13 @@ function toComment(x: Record<string, unknown>): TopComment {
   };
 }
 
-// Comment inclusion rule (user, 2026-12-02, revised same day): every comment
-// with more than 30 likes is kept as a 高赞评论, and on top of those the top
-// 2 comments at or below 30 likes are kept as ordinary 评论. Applied on read
-// as well as on ingest so rows stored under older rules and rows stored from
-// a fuller fetch both render by the current rule.
+// Comment inclusion rule (user, 2026-12-05, replacing the 2026-12-02
+// 高赞评论 rule): simply the top 3 comments by like count — no like
+// threshold and no separate high-like group. Applied on read as well as
+// on ingest so rows stored under older rules and rows stored from a
+// fuller fetch both render by the current rule.
 function applyCommentRule(comments: TopComment[]): TopComment[] {
-  const sorted = [...comments].sort((a, b) => b.likeCount - a.likeCount);
-  const hot = sorted.filter((c) => c.likeCount > 30);
-  const regular = sorted.filter((c) => c.likeCount <= 30).slice(0, 2);
-  return [...hot, ...regular];
+  return [...comments].sort((a, b) => b.likeCount - a.likeCount).slice(0, 3);
 }
 
 function parseTopComments(raw: string): TopComment[] {
@@ -755,12 +752,13 @@ export const Actions = {
   }),
 
   listSavedPosts: defineAction({
-    description: "Lists saved Threads posts with search, category, tag, media-type and status filters and sorting.",
+    description: "Lists saved Threads posts with search, category, tag, media-type, author and status filters and sorting. The author filter (set by the 「只看 TA 的帖子」 button in the author dialog) matches one author's @username exactly, case-insensitively, and combines with the other filters.",
     request: z.object({
       search: z.string().max(200).default(""),
       category: z.string().max(60).default(""),
       tag: z.string().max(60).default(""),
       mediaType: z.string().max(30).default(""),
+      author: z.string().max(60).default(""),
       status: z.enum(["all", "starred", "archived", "uncategorized", "gone"]).default("all"),
       sort: z.enum(["newest", "oldest", "most_liked", "author"]).default("newest"),
       limit: z.number().int().min(1).max(100).default(100),
@@ -790,6 +788,10 @@ export const Actions = {
         rows = rows.filter((r) => isGoneFromThreads(r) || r.category === "已不可见");
       } else if (args.category) rows = rows.filter((r) => r.category === args.category);
       if (args.tag) rows = rows.filter((r) => parseTags(r.tags).includes(args.tag));
+      if (args.author) {
+        const wanted = args.author.trim().toLowerCase();
+        rows = rows.filter((r) => r.authorUsername.toLowerCase() === wanted);
+      }
       // 图片 and 图集 are merged into one type in the UI: the 图片 filter
       // matches both single-image (IMAGE) and carousel (CAROUSEL) posts.
       if (args.mediaType === "IMAGE") rows = rows.filter((r) => r.mediaType === "IMAGE" || r.mediaType === "CAROUSEL");
@@ -974,7 +976,7 @@ export const Actions = {
   }),
 
   requestSuggestions: defineAction({
-    description: "Starts background AI suggestion generation for uncategorized saved posts and returns immediately. This replaces the old synchronous suggestCategories action: a single inference call takes ~20s but the page's action confirmation window is only ~10s, so the page always reported 'could not confirm the result' even when the server succeeded. The spawned task calls completeSuggestions, which does the inference and stores the batch (5 posts) in pending_suggestions; the page polls getPendingSuggestions and paints them onto the cards when they land.",
+    description: "Starts background AI suggestion generation for uncategorized saved posts and returns immediately. This replaces the old synchronous suggestCategories action: a single inference call takes ~20s but the page's action confirmation window is only ~10s, so the page always reported 'could not confirm the result' even when the server succeeded. The spawned task calls completeSuggestions, which does the inference and stores the batch (10 posts) in pending_suggestions; the page polls getPendingSuggestions and paints them onto the cards when they land.",
     request: z.object({}),
     response: z.object({ started: z.boolean(), status: z.string(), message: z.string() }),
     async handler(ctx) {
@@ -1009,7 +1011,7 @@ export const Actions = {
   }),
 
   completeSuggestions: defineAction({
-    description: "Does the actual AI suggestion generation; called only by the background task started from requestSuggestions, never by the page (an inference call takes ~20s, far beyond the page's ~10s confirmation window). Picks up to 5 uncategorized, non-archived posts that do not already have a pending suggestion, runs one inference batch (a retry is safe here — no client is waiting), stores the results in pending_suggestions, and updates the suggestion state to done / error with a user-facing message. The model may ONLY pick from the existing categories — it never proposes new category names (user decision 2026-12-03: new-category proposals duplicated what tags already express). A post that fits no existing category gets no stored suggestion and simply stays 未分类. For tags, the prompt carries the existing tag vocabulary and tells the model to reuse existing tags first; the server additionally canonicalizes any suggested tag that matches an existing tag (trimmed / case-insensitive) to the existing tag's exact spelling, so near-duplicates don't fork the vocabulary. The daily sync never calls this — only the manual 生成建议 flow does.",
+    description: "Does the actual AI suggestion generation; called only by the background task started from requestSuggestions, never by the page (an inference call takes ~20s, far beyond the page's ~10s confirmation window). Picks up to 10 uncategorized, non-archived posts that do not already have a pending suggestion, runs one inference batch (a retry is safe here — no client is waiting), stores the results in pending_suggestions, and updates the suggestion state to done / error with a user-facing message. The model may ONLY pick from the existing categories — it never proposes new category names (user decision 2026-12-03: new-category proposals duplicated what tags already express). A post that fits no existing category gets no stored suggestion and simply stays 未分类. For tags, the prompt carries the existing tag vocabulary and tells the model to reuse existing tags first; the server additionally canonicalizes any suggested tag that matches an existing tag (trimmed / case-insensitive) to the existing tag's exact spelling, so near-duplicates don't fork the vocabulary. The daily sync never calls this — only the manual 生成建议 flow does.",
     request: z.object({}),
     response: z.object({ generated: z.number(), message: z.string() }),
     async handler(ctx) {
@@ -1056,12 +1058,13 @@ export const Actions = {
         })),
       });
       type BatchResult = z.infer<typeof batchSchema>;
-      // One batch of 5 per run. This action runs inside a background
-      // task (see requestSuggestions), so duration is no longer bounded
-      // by the page's confirmation window and a retry is safe: up to 2
-      // attempts at 90s each. The prompt stays lean (220 chars per post)
-      // because inference latency scales with input size.
-      const BATCH_SIZE = 5;
+      // One batch of 10 per run (user request 2026-12-05, was 5). This
+      // action runs inside a background task (see
+      // requestSuggestions), so duration is no longer bounded by the
+      // page's confirmation window and a retry is safe: up to 2
+      // attempts at 90s each. The prompt stays lean (220 chars per
+      // post) because inference latency scales with input size.
+      const BATCH_SIZE = 10;
       const batch = targets.slice(0, BATCH_SIZE);
       const collected: { id: number; category: string; tags: string[]; summary: string }[] = [];
       const seen = new Set<number>();
@@ -1706,7 +1709,7 @@ export const Actions = {
   }),
 
   ingestSavedPosts: defineAction({
-    description: "Ingests Threads saved posts fetched by the refresh task into the local archive. NEW posts are inserted with everything the sync fetched for them — caption, like count, actual comment total, top comments under the inclusion rule (all comments over 30 likes, plus the top 2 at or below 30), the author's self-reply continuation segments (any standalone direct reply by the post author counts as a 贴主追加 segment; the author's replies to other people's comments do not), the pinned comment, and a local blob copy of the author's avatar. EXISTING (historical) posts are left untouched: sync no longer refreshes their like counts, comment totals or comments in the background, because those numbers were already fetched when the post was first synced — the refresh task only sends new posts, and any already-known media_id in a batch is counted as skipped without overwriting stored stats or enrichment. User organization fields and the isGone flag are never touched by ingest; a post enters 已不可见 only when the user marks it after a failed 查看原帖 click. The legacy syncComplete field is accepted for compatibility and ignored. When the batch carries accountProfile (the sync account's own profile, resolved by its numeric user id), it is upserted into account_profile — the footer author credit — with a local blob copy of the avatar.",
+    description: "Ingests Threads saved posts fetched by the refresh task into the local archive. NEW posts are inserted with everything the sync fetched for them — caption, like count, actual comment total, top comments under the inclusion rule (simply the top 3 by like count), the author's self-reply continuation segments (any standalone direct reply by the post author counts as a 贴主追加 segment; the author's replies to other people's comments do not), the pinned comment, and a local blob copy of the author's avatar. EXISTING (historical) posts are left untouched: sync no longer refreshes their like counts, comment totals or comments in the background, because those numbers were already fetched when the post was first synced — the refresh task only sends new posts, and any already-known media_id in a batch is counted as skipped without overwriting stored stats or enrichment. User organization fields and the isGone flag are never touched by ingest; a post enters 已不可见 only when the user marks it after a failed 查看原帖 click. The legacy syncComplete field is accepted for compatibility and ignored. When the batch carries accountProfile (the sync account's own profile, resolved by its numeric user id), it is upserted into account_profile — the footer author credit — with a local blob copy of the avatar.",
     request: z.object({
       accountUsername: z.string().max(100).default(""),
       totalFromThreads: z.number().int().min(0).default(0),
@@ -1946,10 +1949,12 @@ export const Actions = {
       const existing = await db.select().from(schema.savedPosts);
       const knownIds = existing.map((r) => r.mediaId);
 
-      // 特别关注 check rides along with every sync (manual button today;
-      // the daily 09:04 auto sync too if it is ever re-enabled — it calls
-      // this same action). ONLY the authors on the user's own list are
-      // checked, never the account's whole Threads following list.
+      // 特别关注 check rides along with every sync — the manual button
+      // and the daily 09:00 auto sync (managedCronJobs in space.json,
+      // re-enabled 2026-12-05 at the user's request; documented in the
+      // README only, not in the workspace UI) both call this same
+      // action. ONLY the authors on the user's own list are checked,
+      // never the account's whole Threads following list.
       const watched = await db.select().from(schema.watchedAuthors);
       const specialSteps: string[] = watched.length === 0 ? [] : [
         "",
@@ -1960,7 +1965,7 @@ export const Actions = {
         "   (b) 运行 `/opt/hatch/bin/threads-cli profile-threads --account-id <id> --user-id <user_id> --first 10` 拉这位作者最新的帖子。返回的 posts 按时间从新到旧排列，字段与收藏列表相同（media_id、post_caption_text、author_info、media_type、like_count、post_creation_time、url / media_permalink、hashtags）。注意：这个列表并不只含原帖——作者回复别人帖子的回复、还有作者给自己帖子的续写回复（自回复链的每一段），都会作为独立条目混在里面，光看返回字段区分不出来（它们的 post_type 也是 post、没有回复标记），必须按 (c) 的办法甄别，只把原帖收进特别关注。",
         "   (c) 甄别原帖与回复（这一步决定哪些条目算「新帖」）：先再运行 `/opt/hatch/bin/threads-cli profile-replies --account-id <id> --user-id <user_id> --first 20` 拉这位作者的回复列表，里面出现的 media_id 都是回复。然后把 (b) 返回的全部帖子（最多 10 条）的 media_id 每 10 个一组，运行一次 `/opt/hatch/bin/threads-cli fetch-post-comments --account-id <id> --post-ids <id1,id2,...> --limit 50`（和 (e) 给新帖抓评论是同一批数据，不要重复运行）：把每个 post_group 返回的全部 comment_id 收成一个集合——某条 (b) 条目的 media_id 若出现在任何一个 post_group 的评论里，它就是那条帖子下面的一条回复（贴主自回复链的一段），不是原帖。(b) 的条目命中下面任意一条就是回复：① media_id 在 profile-replies 列表里；② media_id 出现在本页任一帖子的评论集合里。回复条目不要收进新帖，但要按第 8 步的要求随 posts 数组一起上报并标 isReply=true——服务端靠它清掉旧流程误收进待处理列表的回复、并顺带修正这些帖子的原帖链接。基线 lastSeenMediaId 仍然永远填 (b) 返回里最新一条帖子的 media_id（列表第一条，哪怕它是一条回复——它和比它旧的条目本轮都已经甄别过了；这次一条都没返回时填 null、保持原基线）。",
         "   (d) 只取新原帖：如果作者已有「上次已见到的最新帖 media_id」，从 (b) 列表最新一条往旧收集，遇到那条 media_id 就停（它和比它旧的都不要），收集到的里面再剔掉 (c) 判定的回复，剩下的才是新原帖。如果作者还没有基线（第一次检查），这次不要收集任何帖子，只按 (c) 的规则记下新的基线——避免把作者的历史旧帖当成新帖刷进来。注意：(c) 命中的回复条目只要比基线新、或正躺在待处理列表里（你无法预知哪些在列表里，就把本页命中的回复都报上去），都要进第 8 步的 posts 数组并标 isReply=true，服务端会自己判断要不要清。",
-        "   (e) 只给收集到的新原帖抓评论：和第一部分第 4 步完全相同的规则（贴主追加分段、置顶评论、点赞 >30 全部收录 + ≤30 补最高的 2 条、commentTotal 取 total_count）——数据就用 (c) 已经抓到的那批 fetch-post-comments 结果（只覆盖本页 10 条以内的帖子；新原帖若不在那批结果里，再单独补跑一次同一条命令）。遇到 429 就停止抓评论，还没抓到的新原帖按 commentsFetched=false 保存，继续第 8 步。",
+        "   (e) 只给收集到的新原帖抓评论：和第一部分第 4 步完全相同的规则（贴主追加分段、置顶评论、评论单纯按点赞从高到低取前 3 条、commentTotal 取 total_count）——数据就用 (c) 已经抓到的那批 fetch-post-comments 结果（只覆盖本页 10 条以内的帖子；新原帖若不在那批结果里，再单独补跑一次同一条命令）。遇到 429 就停止抓评论，还没抓到的新原帖按 commentsFetched=false 保存，继续第 8 步。",
         "8. 调用本 artifact 的 ingestSpecialPosts 动作保存特别关注结果：authors 数组每位作者一条——watchedUsername 填名单上的用户名（上面列表里给的那个）、username 填这次解析到的当前用户名（作者改名了就与 watchedUsername 不同，如实填，不要改回旧名）、resolved（解析成功 true / 失败 false）、userId、name、avatarUrl=profile_pic_url、followerCount、lastSeenMediaId（按 7(c) 的规则）；posts 数组填三组条目（一次最多 100 条）：① 收集到的新原帖——字段与 ingestSavedPosts 的 posts 完全相同，postUrl 同样用 media_permalink、不要用 url 的 /t/<数字> 形式，isReply 填 false，评论按 (e) 的结果填；② (c)/(d) 命中的回复条目——字段填法相同、isReply 填 true、commentsFetched 填 false、continuation / continuationSegments / pinnedComment / topComments 填空值、commentTotal 填 null；③ 本页其余原帖条目（比基线旧的、以前已经同步过的）——也要报上来，isReply 填 false、commentsFetched 填 false、评论相关字段填空值：它们的内容服务端早已存好、会自动跳过不会覆盖，报上来只是为了让服务端把这些帖子已存的「查看原帖」链接从旧的 /t/<数字> 形式修正成 media_permalink（旧链接打开是空白页、跳不到帖子）。就算这次没有新帖，也要调用一次 ingestSpecialPosts（posts 填空数组），好让作者资料、基线和检查时间更新。已经在收藏列表里的帖子服务端会自动去重跳过，你不用管。",
         "9. 全部保存成功后简短汇报：新增收藏几条、特别关注新增几条即可，不要把帖子原文复制到汇报里。",
       ];
@@ -1977,7 +1982,7 @@ export const Actions = {
         "4. 只给新帖子抓评论：把新帖子的 media_id 每 10 个一组，运行 `/opt/hatch/bin/threads-cli fetch-post-comments --account-id <id> --post-ids <id1,id2,...> --limit 50`。背景：Threads 长帖是作者在评论区用自回复一条条续写的，收藏列表只给第一段，正文的其余部分在作者自己的回复里。对每条实际抓到评论的新帖子，整理出五个字段并把 commentsFetched 填 true；新帖子没抓到评论的 commentsFetched 填 false、continuation / continuationSegments / pinnedComment / topComments 填空值、commentTotal 填 null 即可：",
         "   (a) continuationSegments + continuation（贴主续写）：判定规则——作者本人（author_username 与帖子作者相同）发的评论，只要是直接回复原帖的（is_direct_reply 为 true，或 parent_id 等于原帖的 media_id），就算贴主追加，哪怕只有单独一条、后面没有续链，也单独成段；从这类评论出发、沿 parent_id 往下追到的作者本人回复（续写链）同样算追加。但作者本人回复别人评论的评论（parent_id 指向另一位用户的评论）不算追加，那是和读者的互动，按普通评论走 (c) 的收录规则。贴主追加可能不止一段：贴主可能多次追加自己的评论，每一条符合上面条件的作者评论都独立成段，有几条收几条，不要只取第一条，也不要把多条合并成一段。命中的评论按 created_at_ts 从早到晚排序：continuationSegments 是每条的 comment_text 原文组成的数组（一段一条，不要合并）；continuation 是同一批原文用两个换行拼成的字符串。没有作者追加则 segments 填空数组、continuation 填空字符串。",
         "   (b) pinnedComment（贴主置顶评论）：看评论数据里表示置顶的字段（如 is_pinned、pinned、is_pinned_comment 等为 true 的那条，通常是作者本人的评论）。有就整理成 {authorUsername: author_username，authorName: author_name，text: comment_text 原文，likeCount: like_count，commentUrl: comment_url}；如果这条置顶评论同时也是 (a) 续写链的一段，把它从续写里拿掉、只放 pinnedComment，避免重复展示。评论数据里没有任何置顶标记时 pinnedComment 填 null，不要猜。",
-        "   (c) topComments（评论收录）：先排除已经算进 (a) 续写的作者自回复和 (b) 的置顶评论，再看剩下的评论：把点赞数 >30 的全部收进来（按点赞从高到低排序），然后再从点赞数 ≤30 的评论里补收点赞最高的 2 条（不足 2 条有几条收几条，一条评论都没有则空数组）。每条整理成 {authorUsername: author_username，authorName: author_name，text: comment_text 原文，likeCount: like_count，commentUrl: comment_url}。",
+        "   (c) topComments（评论收录）：先排除已经算进 (a) 续写的作者自回复和 (b) 的置顶评论，再看剩下的评论：单纯按点赞数从高到低排序，取前 3 条（不足 3 条有几条收几条，一条评论都没有则空数组），不再区分高赞评论。每条整理成 {authorUsername: author_username，authorName: author_name，text: comment_text 原文，likeCount: like_count，commentUrl: comment_url}。",
         "   (d) commentTotal（实际评论数）：填该帖 post_group 返回的 total_count，就是这条帖子在 Threads 上的评论总数（评论框标题要显示这个实际数字，不是收录进来的条数）；接口没给 total_count 时，用这次实际返回的评论条数代替；两个都没有则填 null。",
         "   遇到 429 就停止抓评论，还没抓到的新帖子按 commentsFetched=false 保存，继续第 5 步。",
         "5. 调用本 artifact 的 ingestSavedPosts 动作保存：accountUsername 填第 1 步的 username，totalFromThreads 填接口返回的 total_count（没有则填 0），accountProfile 填第 1 步按数字 user_id 解析到的账号本人资料 {userId: 账号 id（字符串）, username: 当前 username, name, avatarUrl: profile_pic_url（没有则 null）, followerCount}（第 1 步没解析到就填 null），posts 只填新帖子数组（一次最多 100 条，每条带上第 4 步的字段），syncComplete 填 false（这个字段已停用，同步不再据此判定任何帖子已不可见）。如果这次没有新帖子，也要调用一次 ingestSavedPosts、posts 填空数组，好让同步状态正常结束、账号资料照常更新。",

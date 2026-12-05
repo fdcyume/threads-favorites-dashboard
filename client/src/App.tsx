@@ -253,6 +253,12 @@ export function App() {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("");
   const [tag, setTag] = useState("");
+  // 只看 TA 的帖子： set from the author dialog's filter button. Holds
+  // one author's @username; the list then shows only that author's
+  // saved posts (combined with the other filters). "" = no author
+  // filter. The active filter is shown as a removable chip above the
+  // list so it never silently hides posts.
+  const [authorFilter, setAuthorFilter] = useState("");
   const [mediaType, setMediaType] = useState("");
   const [status, setStatus] = useState<StatusFilter>("all");
   const [sort, setSort] = useState<SortKey>("newest");
@@ -289,9 +295,10 @@ export function App() {
   const [exportMsg, setExportMsg] = useState("");
   const [suggestMsg, setSuggestMsg] = useState("");
   // 特别关注 author dialog: opened by tapping a post's avatar or
-  // @username (in the saved list and in the 特别关注 feed alike). Holds
-  // the tapped author; whether they are already watched is derived from
-  // the watched query below.
+  // @username (in the saved list and in the 特别关注 feed alike) and
+  // by tapping an author chip on the 特别关注 page. Holds the tapped
+  // author; whether they are already watched is derived from the
+  // watched query below.
   const [authorTarget, setAuthorTarget] = useState<{ username: string; name: string; avatarUrl: string | null } | null>(null);
   const [watchErr, setWatchErr] = useState("");
   // Floating action ball: always resident in the bottom-right corner.
@@ -500,6 +507,7 @@ export function App() {
       category,
       tag,
       mediaType,
+      author: authorFilter,
       // The 特别关注 view has its own feed query; the saved-posts list
       // just falls back to "all" while that tab is active (and is
       // disabled below so it doesn't even fire).
@@ -507,7 +515,7 @@ export function App() {
       sort,
       limit: 100,
     }),
-    [search, category, tag, mediaType, status, sort],
+    [search, category, tag, mediaType, authorFilter, status, sort],
   );
   const list = useQuery({
     queryKey: ["posts", listArgs],
@@ -525,6 +533,17 @@ export function App() {
     () => new Set((watched.data?.authors ?? []).map((a) => a.username.toLowerCase())),
     [watched.data],
   );
+  // The full watched-author record for whoever the author dialog is
+  // open on (null when the dialog is closed or the author is not on
+  // the 特别关注 list). The dialog merges the profile-change card
+  // into itself when this record carries a detected change; for
+  // non-watched authors and watched authors with no change, nothing
+  // extra is shown.
+  const authorWatched: WatchedAuthor | null = authorTarget
+    ? (watched.data?.authors ?? []).find(
+        (a) => a.username.toLowerCase() === authorTarget.username.toLowerCase(),
+      ) ?? null
+    : null;
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
@@ -648,6 +667,29 @@ export function App() {
     },
     onError: (e) => setWatchErr(e instanceof Error ? e.message : "取消特别关注失败，请重试"),
   });
+  // Closing the author dialog after it showed a profile-change card
+  // acknowledges the change: the author's chip on the 特别关注 page
+  // loses its darkened highlight, while the change record itself
+  // stays viewable.
+  const markAuthorChangeSeen = useMutation({
+    mutationFn: async (username: string) => await api.markWatchedAuthorChangeSeen({ username }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["watched"] }),
+    onError: () => { /* best-effort: the chip highlight just stays on */ },
+  });
+  const closeAuthorDialog = () => {
+    if (authorWatched?.hasUnseenChange) markAuthorChangeSeen.mutate(authorWatched.username);
+    setAuthorTarget(null);
+  };
+  // 只看 TA 的帖子： filter the saved list to this author, leave the
+  // 特别关注 view if the tap came from its feed (the saved list is
+  // what gets filtered), close the dialog, and jump back to the top
+  // where the filtered list and its removable chip are.
+  const filterToAuthor = (username: string) => {
+    setAuthorFilter(username);
+    if (status === "special") setStatus("all");
+    closeAuthorDialog();
+    scrollToTop(null);
+  };
 
   const d: Dashboard | undefined = dash.data;
   // Kick off the first by-ID author-profile resolution when none is
@@ -698,10 +740,11 @@ export function App() {
     if (category) parts.push(`分类「${category}」`);
     if (tag) parts.push(`标签「${tag}」`);
     if (mediaType) parts.push(`类型「${MEDIA_LABEL[mediaType] ?? mediaType}」`);
+    if (authorFilter) parts.push(`作者「@${authorFilter}」`);
     if (search.trim()) parts.push(`搜索「${search.trim()}」`);
     if (parts.length === 1 && status === "all" && !category) return "全部收藏（未加筛选）";
     return parts.join(" · ");
-  }, [statusLabelForExport, category, tag, mediaType, search, status]);
+  }, [statusLabelForExport, category, tag, mediaType, authorFilter, search, status]);
 
   const handleExportPosts = (onlySelected = false) => {
     const source = onlySelected ? posts.filter((p) => selected.has(p.id)) : posts;
@@ -1209,7 +1252,7 @@ export function App() {
                 <p className="flex flex-wrap items-center gap-x-1 gap-y-1">
                   <span>{category ? <>「<CatText name={category} />」收藏最多的作者：</> : "收藏最多的作者："}</span>
                   {d.topAuthors.slice(0, 5).map((a) => (
-                    <button key={a.username} type="button" aria-label={`搜索作者 @${a.username}`} onClick={() => { setSearch(a.username); setSearchOpen(true); }} className="mx-0.5 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[var(--text)]">
+                    <button key={a.username} type="button" aria-label={`查看作者 @${a.username}`} onClick={() => { setWatchErr(""); setAuthorTarget({ username: a.username, name: a.name, avatarUrl: a.avatarUrl }); }} className="mx-0.5 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[var(--text)]">
                       <AuthorAvatar username={a.username} avatarUrl={a.avatarUrl} />
                       @{a.username}（{a.count}）
                     </button>
@@ -1229,9 +1272,29 @@ export function App() {
             categories={d?.categories ?? ["未分类"]}
             syncing={syncing}
             onAuthorClick={(p) => { setWatchErr(""); setAuthorTarget({ username: p.authorUsername, name: p.authorName, avatarUrl: p.authorAvatarUrl }); }}
+            onAuthorChipClick={(a) => { setWatchErr(""); setAuthorTarget({ username: a.username, name: a.name, avatarUrl: a.avatarUrl }); }}
           />
         ) : (
         <section aria-label="收藏列表" className="mt-4 w-full min-w-0 max-w-full overflow-x-clip">
+          {/* ===== 作者筛选提示条 =====
+              Shown while 只看 TA 的帖子 is active so the narrowed
+              list is never a silent surprise; ✕ clears the author
+              filter and restores the full list. */}
+          {authorFilter && (
+            <div className="mb-4 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+              <p className="min-w-0 flex-1 truncate text-sm">
+                只看 <span data-orig="" className="font-bold">@{authorFilter}</span> 的帖子
+              </p>
+              <button
+                type="button"
+                aria-label={`清除作者筛选，显示全部帖子`}
+                onClick={() => setAuthorFilter("")}
+                className="shrink-0 rounded-full bg-[var(--surface2)] px-3 text-sm font-bold"
+              >
+                ✕ 清除
+              </button>
+            </div>
+          )}
           {/* ===== AI 建议（已移到未分类栏目里）=====
               The card only appears while browsing 未分类 (by category or
               by the 待整理 status tab). Suggestions no longer render as a
@@ -1239,7 +1302,7 @@ export function App() {
               themselves (suggested category / tags shown in place, the
               AI's one-line summary of the post appended to the note) and
               each card carries its own
-              接受建议 button. Still one batch of 5 per click. */}
+              接受建议 button. Still one batch of 10 per click. */}
           {(category === "未分类" || status === "uncategorized") && d && d.uncategorized > 0 && (
             <section aria-label="AI 分类建议" className="mb-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
               <div className="flex items-center justify-between gap-3">
@@ -1251,13 +1314,13 @@ export function App() {
                   onClick={() => { setSuggestMsg(""); suggest.mutate(); }}
                   className="rounded-full border border-[var(--text)] px-3 text-sm font-medium disabled:opacity-50"
                 >
-                  {suggestRunning ? "生成中…" : suggestions.length > 0 ? "再建议 5 条" : "生成建议"}
+                  {suggestRunning ? "生成中…" : suggestions.length > 0 ? "再建议 10 条" : "生成建议"}
                 </button>
               </div>
               <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                给未分类的帖子建议分类和标签，一次处理 5 条。建议在后台生成，好了会自动标在下面的帖子上。可以手动编辑修改保存，也可直接接受建议。分类只会从已有分类里选，套不进任何已有分类的帖子会先留在未分类；打标签时会优先用你已经用过的标签。
+                给未分类的帖子建议分类和标签，一次处理 10 条。建议在后台生成，好了会自动标在下面的帖子上。可以手动编辑修改保存，也可直接接受建议。分类只会从已有分类里选，套不进任何已有分类的帖子会先留在未分类；打标签时会优先用你已经用过的标签。
               </p>
-              {suggestRunning && <p className="mt-2 text-xs text-[var(--dim)]" role="status">正在后台分析这 5 条帖子，大约半分钟，生成好会自动标在帖子上，可以离开应用…</p>}
+              {suggestRunning && <p className="mt-2 text-xs text-[var(--dim)]" role="status">正在后台分析这 10 条帖子，大约半分钟，生成好会自动标在帖子上，可以离开应用…</p>}
               {suggestError && <p className="mt-2 text-xs text-[var(--danger)]" role="alert">{suggestError}</p>}
               {suggestions.length > 0 && !suggestRunning && (
                 <p className="mt-2 text-xs" role="status">已给 {suggestions.length} 条帖子标上建议，往下在帖子上点「接受建议」逐条应用。</p>
@@ -1290,7 +1353,7 @@ export function App() {
                   <button
                     type="button"
                     aria-label="清除全部筛选"
-                    onClick={() => { setSearch(""); setCategory(""); setTag(""); setMediaType(""); setStatus("all"); }}
+                    onClick={() => { setSearch(""); setCategory(""); setTag(""); setMediaType(""); setAuthorFilter(""); setStatus("all"); }}
                     className="mt-3 rounded-full border border-[var(--text)] px-4 text-sm"
                   >
                     清除筛选
@@ -1512,22 +1575,42 @@ export function App() {
         </div>
       )}
 
-      {/* ===== 特别关注作者弹窗 =====
-          Opened by tapping a post's avatar or @username anywhere. Shows
-          the author and one toggle button: 加入特别关注 when they're not
-          on the list yet, 已在特别关注中 + 取消特别关注 when they are.
-          The dialog stays open after toggling so the state change is
-          visible; ✕ closes it. */}
+      {/* ===== 作者弹窗 =====
+          THE shared author dialog: opened by tapping a post's avatar
+          or @username anywhere, by tapping an author chip on the
+          特别关注 page (via onAuthorChipClick), AND by tapping an
+          author in the 收藏最多的作者 row — every entry point shows
+          this one card (user requests 2026-12-05: chips share the
+          new profile card; the 特别关注 page's old standalone
+          profile dialog was removed; the top-authors row no longer
+          jumps into search but opens this card too).
+          Contents, top to bottom:
+          - the author header and the 特别关注 toggle: 加入特别关注
+            when they're not on the list yet, 已在特别关注中 +
+            取消特别关注 when they are. The dialog stays open after
+            toggling so the state change is visible.
+          - a 只看 TA 的帖子 button that filters the saved list to
+            this author (and closes the dialog).
+          - ONLY when the author is on the 特别关注 list AND a
+            profile change was detected for them: the merged
+            old → new profile card (two stacked blocks, one avatar
+            each spanning the @username + nickname lines, a divider
+            between them, 旧 / 新 labels at the right ends).
+            Non-watched authors and watched authors with no recorded
+            change never see that card.
+          Closing (✕ or the filter button) acknowledges a shown
+          change, clearing the author's darkened chip highlight on
+          the 特别关注 page; the record itself stays. */}
       {authorTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-x-clip bg-black/50 px-4" role="dialog" aria-modal="true" aria-label="特别关注作者">
-          <div className="w-full min-w-0 max-w-sm overflow-x-clip rounded-3xl bg-[var(--surface)] p-5 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-x-clip bg-black/50 px-4" role="dialog" aria-modal="true" aria-label="作者">
+          <div className="max-h-[85dvh] w-full min-w-0 max-w-sm overflow-y-auto overflow-x-clip rounded-3xl bg-[var(--surface)] p-5 shadow-xl">
             <div className="flex items-center gap-3">
               <DialogAvatar username={authorTarget.username} avatarUrl={authorTarget.avatarUrl} />
               <div className="min-w-0 flex-1">
                 <p className="long-text truncate text-base font-bold">@{authorTarget.username}</p>
                 {authorTarget.name && <p data-orig="" className="truncate text-sm text-[var(--dim)]">{authorTarget.name}</p>}
               </div>
-              <button type="button" aria-label="关闭特别关注弹窗" onClick={() => setAuthorTarget(null)} className="shrink-0 rounded-full bg-[var(--surface2)] px-3 text-sm">✕</button>
+              <button type="button" aria-label="关闭作者弹窗" onClick={closeAuthorDialog} className="shrink-0 rounded-full bg-[var(--surface2)] px-3 text-sm">✕</button>
             </div>
             {watchedSet.has(authorTarget.username.toLowerCase()) ? (
               <>
@@ -1559,6 +1642,41 @@ export function App() {
               </>
             )}
             {watchErr && <p className="mt-2 text-xs text-[var(--danger)]" role="alert">{watchErr}</p>}
+            <button
+              type="button"
+              aria-label={`只看 @${authorTarget.username} 的帖子`}
+              onClick={() => filterToAuthor(authorTarget.username)}
+              className="mt-3 w-full rounded-full border border-[var(--text)] py-2.5 font-bold"
+            >
+              只看 TA 的帖子
+            </button>
+            {authorWatched?.change && (
+              <div className="mt-5 border-t border-[var(--border)] pt-4">
+                <p className="text-sm font-bold">资料更新</p>
+                {authorWatched.profileChangedAt && (
+                  <p className="mt-1 text-xs text-[var(--dim)]">
+                    {`发现于 ${fmtDateTime(authorWatched.profileChangedAt)}`}
+                  </p>
+                )}
+                <div className="mt-3 flex min-w-0 items-center gap-3">
+                  <DialogAvatar username={authorWatched.change.oldUsername} avatarUrl={authorWatched.change.oldAvatarUrl} />
+                  <div className="flex min-w-0 flex-col justify-center">
+                    <span className="long-text text-base font-bold leading-6">@{authorWatched.change.oldUsername}</span>
+                    <span data-orig="" className="long-text text-base font-bold leading-6">{authorWatched.change.oldName || "（无昵称）"}</span>
+                  </div>
+                  <span aria-label="旧资料" className="ml-auto shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-sm font-bold text-[var(--dim)]">旧</span>
+                </div>
+                <div aria-hidden className="my-4 h-px w-full bg-[var(--border)]" />
+                <div className="flex min-w-0 items-center gap-3">
+                  <DialogAvatar username={authorWatched.change.newUsername} avatarUrl={authorWatched.change.newAvatarUrl} />
+                  <div className="flex min-w-0 flex-col justify-center">
+                    <span className="long-text text-base font-bold leading-6">@{authorWatched.change.newUsername}</span>
+                    <span data-orig="" className="long-text text-base font-bold leading-6">{authorWatched.change.newName || "（无昵称）"}</span>
+                  </div>
+                  <span aria-label="新资料" className="ml-auto shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-sm font-bold text-[var(--dim)]">新</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1860,33 +1978,30 @@ function CommentText({ text, forceExpanded = false }: { text: string; forceExpan
   );
 }
 
-// One comment group on a post card. Both groups sit on a tinted background
-// so the comment area reads as distinct from the post body above it, and
-// the two groups stack flush against each other with no gap or divider
-// between them, distinguished only by background color: ordinary 评论 uses
-// --surface2 (#F3F1EC), and 高赞评论 (likes > 30) uses --hot-bg, only
-// slightly deeper than --surface2 in both light and dark mode. Comments
-// sit nearly flush with the post text (minimal side padding) and are
-// separated from each other by a light dashed divider instead of
-// individual boxes. `countLabel` overrides the header count: the 评论
-// group shows the post's actual total comment count from Threads, not
-// how many are stored here. `forceExpanded` is the post body's expanded
-// state, forwarded to every comment so they unfold together with it.
+// The comment group on a post card: simply the top 3 comments by like
+// count (no separate 高赞评论 group any more — user decision
+// 2026-12-05). The group sits on a tinted background (--surface2,
+// #F3F1EC) so the comment area reads as distinct from the post body
+// above it. Comments sit nearly flush with the post text (minimal side
+// padding) and are separated from each other by a light dashed divider
+// instead of individual boxes. `countLabel` overrides the header count:
+// the group shows the post's actual total comment count from Threads,
+// not how many are stored here. `forceExpanded` is the post body's
+// expanded state, forwarded to every comment so they unfold together
+// with it.
 function CommentGroup({
-  title, comments, strong = false, countLabel, tight = false, forceExpanded = false,
+  title, comments, countLabel, forceExpanded = false,
 }: {
   title: string;
   comments: Post["topComments"];
-  strong?: boolean;
   countLabel?: number;
-  tight?: boolean;
   forceExpanded?: boolean;
 }) {
   if (comments.length === 0) return null;
   return (
     <div
-      className={`${tight ? "" : "mt-3 "}w-full min-w-0 max-w-full overflow-x-clip rounded-md px-2 py-2`}
-      style={{ background: strong ? "var(--hot-bg)" : "var(--surface2)" }}
+      className="mt-3 w-full min-w-0 max-w-full overflow-x-clip rounded-md px-2 py-2"
+      style={{ background: "var(--surface2)" }}
     >
       <p className="text-xs font-bold text-[var(--dim)]">{title} · {countLabel ?? comments.length} 条</p>
       <ul className="mt-1">
@@ -1928,14 +2043,20 @@ function CommentGroup({
 // keep / discard decision. Keeping opens the shared organizer sheet as
 // the 分类卡片 (pick a category now, or save into 未分类 and let AI
 // suggestions handle it later); a kept post lands in the saved archive
-// flagged 只存在本地， and the notice here — with a jump to the original
-// post — makes clear it is NOT saved in Threads itself.
+// flagged 只存在本地， and a top-pinned banner （本地收藏成功 + a
+// 「去原帖收藏」 jump to the original post) confirms the keep.
 function SpecialFeed({
-  categories, syncing, onAuthorClick,
+  categories, syncing, onAuthorClick, onAuthorChipClick,
 }: {
   categories: string[];
   syncing: boolean;
   onAuthorClick: (p: Post) => void;
+  // Tapping an author chip opens the SAME author dialog the post
+  // cards use (App-level authorTarget): header, 特别关注 toggle,
+  // 只看 TA 的帖子， and — when this author has a recorded profile
+  // change — the merged old → new profile card inside it. There is
+  // no separate profile dialog on this page any more.
+  onAuthorChipClick: (a: WatchedAuthor) => void;
 }) {
   const queryClient = useQueryClient();
   const [input, setInput] = useState("");
@@ -1944,15 +2065,6 @@ function SpecialFeed({
   const [keepErr, setKeepErr] = useState("");
   const [keptNotice, setKeptNotice] = useState<{ username: string; postUrl: string } | null>(null);
   const [feedErr, setFeedErr] = useState("");
-  // The author whose profile dialog is open. EVERY author chip opens
-  // it: the dialog shows the profile in two stacked blocks — the upper
-  // block pairs the (old) avatar with the @username and the nickname,
-  // a divider, then the lower block pairs the new avatar with the new
-  // @username / nickname. With no recorded change, the current profile
-  // fills the upper block and the lower block reports 暂无更新.
-  // Opening the dialog acknowledges a pending change: closing it
-  // clears the chip's darkened highlight.
-  const [changeTarget, setChangeTarget] = useState<WatchedAuthor | null>(null);
   // After adding an author whose profile (avatar) is being resolved in
   // the background, poll the author list briefly so the chip's avatar
   // appears on its own when the resolution lands; the window is bounded
@@ -2043,15 +2155,6 @@ function SpecialFeed({
     onSuccess: invalidateAll,
     onError: (e) => setFeedErr(e instanceof Error ? e.message : "取消特别关注失败，请重试"),
   });
-  const markChangeSeen = useMutation({
-    mutationFn: async (username: string) => await api.markWatchedAuthorChangeSeen({ username }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["watched"] }),
-    onError: (e) => setFeedErr(e instanceof Error ? e.message : "标记已看失败，请重试"),
-  });
-  const closeChangeDialog = () => {
-    if (changeTarget?.hasUnseenChange) markChangeSeen.mutate(changeTarget.username);
-    setChangeTarget(null);
-  };
   const keep = useMutation({
     mutationFn: async (args: Parameters<typeof api.keepSpecialPost>[0]) => await api.keepSpecialPost(args),
     onSuccess: (_r, args) => {
@@ -2068,36 +2171,6 @@ function SpecialFeed({
     onSuccess: invalidateAll,
     onError: (e) => setFeedErr(e instanceof Error ? e.message : "删除失败，请重试"),
   });
-
-  // Profile dialog values. With a recorded change, the upper block is
-  // the change's old snapshot and the lower block its new snapshot.
-  // With no recorded change, the author's CURRENT profile fills the
-  // upper block and the lower block stays empty （暂无更新）.
-  // The dialog reads the LIVE author row (matched by the immutable
-  // userId when known, else by @username) rather than the snapshot
-  // captured when the chip was tapped: while the dialog is open, a
-  // finishing sync refetches the list, and the lower （新） block must
-  // show the avatar that sync actually landed — a frozen snapshot
-  // kept showing the previous avatar there (user report 2026-12-05).
-  const liveTarget = changeTarget
-    ? authors.find((a) => (changeTarget.userId && a.userId
-        ? a.userId === changeTarget.userId
-        : a.username.toLowerCase() === changeTarget.username.toLowerCase())) ?? changeTarget
-    : null;
-  const profileOld = liveTarget
-    ? {
-        username: liveTarget.change?.oldUsername ?? liveTarget.username,
-        name: liveTarget.change?.oldName ?? liveTarget.name,
-        avatarUrl: liveTarget.change ? liveTarget.change.oldAvatarUrl : liveTarget.avatarUrl,
-      }
-    : null;
-  const profileNew = liveTarget?.change
-    ? {
-        username: liveTarget.change.newUsername,
-        name: liveTarget.change.newName,
-        avatarUrl: liveTarget.change.newAvatarUrl,
-      }
-    : null;
 
   return (
     <section aria-label="特别关注" className="mt-4 w-full min-w-0 max-w-full overflow-x-clip">
@@ -2132,7 +2205,11 @@ function SpecialFeed({
         </div>
         {formErr && <p className="mt-1.5 text-xs text-[var(--danger)]" role="alert">{formErr}</p>}
         <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-          同步收藏时只检查这几位作者有没有发新原帖，不看你的全部关注。第一次检查只记下他们当前的最新帖，之后的新帖才会出现在这里。同步时也会顺便看他们有没有改用户名、昵称或头像：点任意一位作者的按钮都能查看资料；改了的作者按钮会变深，点开能看到旧资料和新资料的上下对比。
+          同步收藏时只检查这几位作者有没有发新帖，不看你Threads的全部关注。
+          <br />
+          同步时也会顺便看他们有没有改用户名、昵称或头像：在此页点作者气泡能查看资料；
+          <br />
+          资料变更的作者按钮会变深，点开能看到旧资料和新资料对比。
         </p>
       </form>
 
@@ -2161,19 +2238,11 @@ function SpecialFeed({
                     : a.change
                       ? `查看 @${a.username} 的资料（含上次更新的旧 → 新对比）`
                       : `查看 @${a.username} 的资料`}
-                  onClick={() => setChangeTarget(a)}
+                  onClick={() => onAuthorChipClick(a)}
                   className="flex min-w-0 items-center gap-2 rounded-full text-left"
                 >
                   <AuthorAvatar username={a.username} avatarUrl={a.avatarUrl} />
                   <span className="text-sm font-bold">@{a.username}</span>
-                  {a.hasUnseenChange && (
-                    <span
-                      className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold text-white"
-                      style={{ background: "var(--gold)" }}
-                    >
-                      资料有更新
-                    </span>
-                  )}
                 </button>
                 {a.resolveFailed && (
                   <span className="text-[11px] font-bold" style={{ color: "var(--danger)" }}>未找到该账号</span>
@@ -2217,32 +2286,37 @@ function SpecialFeed({
       )}
 
       {keptNotice && (
+        // 置顶横幅 (user request 2026-12-05): replaces the old inline
+        // gold notice card. Fixed to the viewport top so it stays
+        // visible wherever the feed is scrolled; one short line, a
+        // button that jumps to the original post so the user can also
+        // save it in Threads, and an ✕ to dismiss.
         <div
-          className="mt-4 flex flex-wrap items-center gap-2 rounded-[var(--radius)] border border-dashed px-4 py-3"
+          className="fixed inset-x-0 top-0 z-40 border-b px-4 pb-2.5 pt-safe"
           style={{ borderColor: "var(--gold)", background: "var(--gold-bg)" }}
           role="status"
         >
-          <p className="min-w-0 flex-1 text-sm leading-relaxed">
-            已收藏到工作台。这条<b>只存在本地</b>，还没有存进 Threads 的收藏夹——想在 Threads 里也留一份，点右边去原帖点收藏。
-          </p>
-          <a
-            href={keptNotice.postUrl}
-            target="_blank"
-            rel="noreferrer"
-            aria-label={`去 Threads 打开 @${keptNotice.username} 的这条帖子并收藏`}
-            className="shrink-0 rounded-full px-4 py-1.5 text-sm font-bold text-white"
-            style={{ background: "var(--gold)" }}
-          >
-            去 Threads 收藏 ↗
-          </a>
-          <button
-            type="button"
-            aria-label="关闭只存在本地提示"
-            onClick={() => setKeptNotice(null)}
-            className="shrink-0 rounded-full bg-[var(--surface)] px-2.5 text-sm"
-          >
-            ✕
-          </button>
+          <div className="mx-auto flex w-full max-w-3xl items-center gap-2 pt-2.5">
+            <p className="min-w-0 flex-1 text-sm font-bold">本地收藏成功</p>
+            <a
+              href={keptNotice.postUrl}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={`去原帖收藏 @${keptNotice.username} 的这条帖子`}
+              className="shrink-0 rounded-full px-4 py-1.5 text-sm font-bold text-white"
+              style={{ background: "var(--gold)" }}
+            >
+              去原帖收藏
+            </a>
+            <button
+              type="button"
+              aria-label="关闭本地收藏成功提示"
+              onClick={() => setKeptNotice(null)}
+              className="shrink-0 rounded-full bg-[var(--surface)] px-2.5 text-sm"
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -2305,76 +2379,6 @@ function SpecialFeed({
         />
       )}
 
-      {/* ===== 作者资料弹窗 =====
-          Opened from ANY watched-author chip, changed or not. Layout
-          is two stacked blocks separated by a divider. Each block has
-          ONE avatar on the left whose height spans the two text lines
-          on the right (avatar height = two lines of text, not one
-          avatar per line):
-            [旧头像] @旧用户名
-                     旧昵称
-            ---
-            [新头像] @新用户名
-                     新昵称
-          DialogAvatar is 48px tall and each text line is leading-6
-          (24px), so the single avatar exactly covers both lines.
-          With a recorded change the blocks show the change's old and
-          new snapshots. With no recorded change the author's current
-          profile fills the upper （旧） block and the lower （新） block
-          shows 暂无更新. Each block carries a 旧 / 新 label at its
-          right end (user request 2026-12-05), and the blocks render
-          the LIVE author row (liveTarget), not the tap-time snapshot,
-          so a sync landing while the dialog is open updates the new
-          avatar in place. Closing (✕ or 知道了） acknowledges a
-          pending change and clears the chip's darkened highlight; the
-          record itself stays viewable from the chip. */}
-      {liveTarget && profileOld && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-x-clip bg-black/50 px-4" role="dialog" aria-modal="true" aria-label={liveTarget.change ? "作者资料更新" : "作者资料"}>
-          <div className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-3xl bg-[var(--surface)] p-5 shadow-xl">
-            <div className="flex items-center justify-between gap-3">
-              <h3 className="font-display text-lg font-bold">{liveTarget.change ? "资料更新" : "作者资料"}</h3>
-              <button type="button" aria-label="关闭作者资料弹窗" onClick={closeChangeDialog} className="shrink-0 rounded-full bg-[var(--surface2)] px-3 text-sm">✕</button>
-            </div>
-            {liveTarget.change && liveTarget.profileChangedAt && (
-              <p className="mt-1 text-xs text-[var(--dim)]">
-                {`发现于 ${fmtDateTime(liveTarget.profileChangedAt)}`}
-              </p>
-            )}
-            <div className="mt-4 flex min-w-0 items-center gap-3">
-              <DialogAvatar username={profileOld.username} avatarUrl={profileOld.avatarUrl} />
-              <div className="flex min-w-0 flex-col justify-center">
-                <span className="long-text text-base font-bold leading-6">@{profileOld.username}</span>
-                <span data-orig="" className="long-text text-base font-bold leading-6">{profileOld.name || "（无昵称）"}</span>
-              </div>
-              <span aria-label="旧资料" className="ml-auto shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-sm font-bold text-[var(--dim)]">旧</span>
-            </div>
-            <div aria-hidden className="my-4 h-px w-full bg-[var(--border)]" />
-            {profileNew ? (
-              <div className="flex min-w-0 items-center gap-3">
-                <DialogAvatar username={profileNew.username} avatarUrl={profileNew.avatarUrl} />
-                <div className="flex min-w-0 flex-col justify-center">
-                  <span className="long-text text-base font-bold leading-6">@{profileNew.username}</span>
-                  <span data-orig="" className="long-text text-base font-bold leading-6">{profileNew.name || "（无昵称）"}</span>
-                </div>
-                <span aria-label="新资料" className="ml-auto shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-sm font-bold text-[var(--dim)]">新</span>
-              </div>
-            ) : (
-              <div className="flex min-w-0 items-start gap-3">
-                <p className="min-w-0 flex-1 text-sm text-[var(--dim)]">暂无更新：这位作者还没有改过用户名、昵称或头像，上面的就是当前资料。</p>
-                <span aria-label="新资料" className="shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-sm font-bold text-[var(--dim)]">新</span>
-              </div>
-            )}
-            <button
-              type="button"
-              aria-label="知道了，关闭作者资料弹窗"
-              onClick={closeChangeDialog}
-              className="mt-5 w-full rounded-full bg-[var(--text)] px-4 py-2 text-sm font-bold text-[var(--bg)]"
-            >
-              知道了
-            </button>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
@@ -2587,16 +2591,9 @@ function PostCard({
             </p>
           )}
           <CommentGroup
-            title="高赞评论"
-            comments={post.topComments.filter((c) => c.likeCount > 30)}
-            strong
-            forceExpanded={expanded}
-          />
-          <CommentGroup
             title="评论"
-            comments={post.topComments.filter((c) => c.likeCount <= 30)}
+            comments={post.topComments}
             countLabel={post.commentTotal ?? undefined}
-            tight={post.topComments.some((c) => c.likeCount > 30)}
             forceExpanded={expanded}
           />
           {post.archivedAt && (
